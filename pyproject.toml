@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fp4local-abliterated"
-version = "0.2.1"
-description = "vLLM plugin that loads FP4-Local checkpoints and abliterates models at inference time"
+version = "0.3.0"
+description = "vLLM plugin that abliterates models at inference time, without editing their weights"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10"
-# 0.32.0 has no NVFP4 PLE tables (vllm-project/vllm#56273) and allocates
-# FP4-Local's table as bf16, four times its size.
+# 0.32.0 has no NVFP4 PLE tables (vllm-project/vllm#56273), which the
+# NVFP4 Qwen4Exp checkpoints this was tested with use.
 dependencies = ["vllm>=0.32.1rc0"]
 
 [project.scripts]

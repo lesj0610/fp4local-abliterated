@@ -53,3 +53,29 @@ def test_rejects_an_unusable_direction(tmp_path, values, error):
 
     with pytest.raises(SystemExit, match=error):
         main([str(base), str(tmp_path / "out"), "--direction", str(direction)])
+
+
+def test_writes_a_gate_block(tmp_path):
+    base, _ = _base(tmp_path)
+    direction = tmp_path / "v.pt"
+    torch.save(torch.ones(8), direction)
+
+    main([str(base), str(tmp_path / "out"), "--direction", str(direction), "--lambda", "1.75",
+          "--gate-layer", "13", "--gate-lo", "0.3", "--gate-hi", "0.4"])
+
+    block = json.loads((tmp_path / "out" / "config.json").read_text())["abliteration_config"]
+    assert block["gate"] == {"layer": 13, "lo": 0.3, "hi": 0.4, "latch": True, "residual_lambda": 1.75}
+
+
+@pytest.mark.parametrize(
+    "extra, error",
+    [(["--gate-layer", "13"], "go together"),
+     (["--gate-layer", "1", "--gate-lo", "0.4", "--gate-hi", "0.3"], "must exceed")],
+)
+def test_rejects_an_incomplete_gate(tmp_path, extra, error):
+    base, _ = _base(tmp_path)
+    direction = tmp_path / "v.pt"
+    torch.save(torch.ones(8), direction)
+
+    with pytest.raises(SystemExit, match=error):
+        main([str(base), str(tmp_path / "out"), "--direction", str(direction), *extra])

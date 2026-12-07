@@ -6,6 +6,7 @@ shared, so supporting another vLLM architecture means adding one entry here.
 This module imports nothing from vLLM so the CLI can use it without a GPU.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 
@@ -20,6 +21,26 @@ class Adapter:
     writers: dict[str, tuple[str, ...]]
     # (owner, submodule) pairs whose output only ends with the residual write.
     packed_writers: frozenset[tuple[str, str]] = field(default_factory=frozenset)
+    # For the abliteration gate: (decoder layer, forward kwargs) -> (residual
+    # entering the layer, kwargs to call it with). None: no gate support.
+    gate_residual: Callable | None = None
+
+
+def _qwen4exp_gate_residual(layer, kwargs):
+    """Materialize the multi-stream residual entering a Qwen4Exp decoder layer.
+
+    The layer may get the previous block's output still pending; fold it in the
+    way the layer itself would, and call the layer with nothing pending.
+    """
+    if getattr(layer, "use_hc_sequence_parallel", False):
+        raise NotImplementedError("abliteration gate needs full token rows")
+    hidden_states = kwargs["hidden_states"]
+    if kwargs.get("prev_block_output") is not None:
+        hidden_states = layer.attn_hyper_connection.combine(
+            hidden_states, kwargs["prev_block_output"], kwargs["prev_injection"]
+        )
+        kwargs = {**kwargs, "prev_block_output": None, "prev_injection": None}
+    return hidden_states, kwargs
 
 
 QWEN4EXP = Adapter(
@@ -38,6 +59,7 @@ QWEN4EXP = Adapter(
     },
     # kv_proj packs [key | value]; only the value reaches the residual.
     packed_writers=frozenset({("Qwen4ExpPLELayer", "kv_proj")}),
+    gate_residual=_qwen4exp_gate_residual,
 )
 
 ADAPTERS = (QWEN4EXP,)

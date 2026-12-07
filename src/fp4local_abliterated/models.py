@@ -21,7 +21,9 @@ def __getattr__(name: str):
 
     def __init__(self, *, vllm_config, prefix: str = "") -> None:
         base.__init__(self, vllm_config=vllm_config, prefix=prefix)
-        attach_abliteration(self, vllm_config.model_config.hf_config, adapter)
+        attach_abliteration(
+            self, vllm_config.model_config.hf_config, adapter, vllm_config
+        )
 
     cls = type(name, (base,), {"__init__": __init__, "__module__": __name__})
     globals()[name] = cls

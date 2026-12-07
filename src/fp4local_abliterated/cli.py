@@ -36,7 +36,29 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument("--lambda", dest="lam", type=float, default=1.0)
     parser.add_argument("--source", help="where the direction came from")
+    gate = parser.add_argument_group(
+        "gate", "project only prompts that score along the direction (see README)"
+    )
+    gate.add_argument("--gate-layer", type=int, help="decoder layer that computes the gate")
+    gate.add_argument("--gate-lo", type=float, help="score at which the gate opens")
+    gate.add_argument("--gate-hi", type=float, help="score at which the gate is fully open")
+    gate.add_argument(
+        "--gate-residual-lambda",
+        type=float,
+        help="projection of the residual entering the gate layer (default: --lambda)",
+    )
+    gate.add_argument(
+        "--no-gate-latch",
+        dest="gate_latch",
+        action="store_false",
+        help="gate token by token instead of holding the last prompt token's gate",
+    )
     args = parser.parse_args(argv)
+    gate_args = (args.gate_layer, args.gate_lo, args.gate_hi)
+    if any(v is not None for v in gate_args) and None in gate_args:
+        raise SystemExit("--gate-layer, --gate-lo and --gate-hi go together")
+    if args.gate_layer is not None and not args.gate_hi > args.gate_lo:
+        raise SystemExit("--gate-hi must exceed --gate-lo")
 
     config = json.loads((args.base / "config.json").read_text())
     architectures = config.get("architectures") or []
@@ -50,6 +72,15 @@ def main(argv: list[str] | None = None) -> None:
     if not torch.isfinite(norm) or norm == 0:
         raise SystemExit(f"direction norm is {norm.item()}, cannot normalize")
     block = {"lambda": args.lam, "direction": (direction / norm).tolist()}
+    if args.gate_layer is not None:
+        res = args.lam if args.gate_residual_lambda is None else args.gate_residual_lambda
+        block["gate"] = {
+            "layer": args.gate_layer,
+            "lo": args.gate_lo,
+            "hi": args.gate_hi,
+            "latch": args.gate_latch,
+            "residual_lambda": res,
+        }
     if args.source:
         block["source"] = args.source
     config["abliteration_config"] = block

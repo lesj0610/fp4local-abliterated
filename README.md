@@ -1,35 +1,20 @@
 # fp4local-abliterated
 
-A vLLM plugin for NVIDIA's FP4-Local checkpoints. It does two separate things:
-
-- **Loading.** It reads the parts of the FP4-Local format that vLLM releases do not read yet: CSF-compressed NVFP4 expert scales and safetensors shards kept under `tensors/`. This works for any model vLLM serves, with or without abliteration.
-- **Abliteration.** It removes a refusal direction at inference time, so a quantized checkpoint can be abliterated without touching (or re-quantizing) its weights. Quantization-aware trained weights, like the NVFP4 and MXFP8 weights of [Qwen3.8-Flash-Next-FP4-Local](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local), would lose accuracy if they were dequantized, edited and quantized again. This works for the architectures listed under Architectures below.
+A vLLM plugin that removes a refusal direction at inference time, so a quantized checkpoint can be abliterated without touching (or re-quantizing) its weights. Quantization-aware trained weights, like the NVFP4 and MXFP8 weights of [Qwen3.8-Flash-Next-FP4-Local](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local), would lose accuracy if they were dequantized, edited and quantized again. This works for the architectures listed under Architectures below.
 
 ## Requirements
 
-vLLM 0.32.1rc0 or newer, declared as a dependency. Qwen3.8-Flash-Next-FP4-Local stores its PLE table in NVFP4, which vLLM reads since vLLM pull request #56273. vLLM 0.32.0 predates that change and allocates the table as bf16, 95 GiB instead of 27 GiB; with `--engram-config '{"cpu_offload": true}'` that is pinned host memory, which can exhaust the host. Until 0.32.1 is on PyPI, install a nightly build:
+vLLM 0.32.1rc0 or newer, declared as a dependency. Qwen4Exp checkpoints that store their PLE table in NVFP4 need vLLM pull request #56273, which 0.32.0 predates. For a custom vLLM build whose version string does not satisfy the requirement, install the plugin with `--no-deps`.
 
 ```bash
-uv pip install -U vllm --pre --torch-backend=auto --extra-index-url https://wheels.vllm.ai/nightly
 pip install fp4local-abliterated
 ```
 
-For a custom vLLM build whose version string does not satisfy the requirement, install the plugin with `--no-deps`; the build must include #56273.
-
 vLLM loads the plugin through its `vllm.general_plugins` entry point; no flag is needed.
 
-## Loading FP4-Local checkpoints
+### FP4-Local loading was removed in 0.3.0
 
-| Checkpoint | Scale encoding | Shards |
-|---|---|---|
-| [Qwen3.8-Flash-Next-FP4-Local](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local) | `csf` | all under `tensors/` |
-| [GLM-5.3-Flash-FP4-Local](https://huggingface.co/nvidia/GLM-5.3-Flash-FP4-Local) | `csf_32x2_v1` | in the root, and one under `tensors/` |
-
-The plugin decodes the scales while vLLM reads the weights, so the model gets the same scales as from an uncompressed checkpoint, and it adds the shards the index lists under `tensors/` to the ones vLLM finds in the root. A shard the index lists but that is missing fails the load.
-
-The decoders give the same bytes as the reference decoders on every scale matrix of Qwen3.8-Flash-Next-FP4-Local and on 378 matrices covering all 42 layers of GLM-5.3-Flash-FP4-Local. Only Qwen3.8-Flash-Next-FP4-Local has been served with the plugin.
-
-Both parts wrap internal functions of vLLM's default loader and follow vLLM pull requests #64312 (decoding) and #64739 (shards). The decoding switches itself off once vLLM has its own decoders, and the shard lookup changes nothing once vLLM finds those shards itself.
+Versions 0.2.x also read the parts of NVIDIA's FP4-Local format that vLLM did not read yet: CSF-compressed NVFP4 expert scales and safetensors shards kept under `tensors/`. That support follows vLLM pull requests #64312 (decoding) and #64739 (shards) and is no longer part of this plugin. To serve an FP4-Local checkpoint such as Qwen3.8-Flash-Next-FP4-Local or GLM-5.3-Flash-FP4-Local, use a vLLM build that includes both pull requests, or keep `fp4local-abliterated<0.3`.
 
 ## Abliteration
 
@@ -67,13 +52,53 @@ Abliteration on AbliteratedQwen4ExpMTP: lambda 1.5, 5 residual writes in 1 layer
 
 If the line is missing, the model is being served without abliteration.
 
+### Gating on the prompt
+
+A plain projection changes every request. With a `gate` block the projection is applied only to requests whose prompt points along the direction, and other requests are served by the unmodified model:
+
+- writers before decoder layer `layer`, and the embedding, are left alone;
+- at the entry of that layer each token gets a score `s = vᵀx`, with `x` the residual averaged over its hyper-connection streams, and a gate `g = clamp((s − lo) / (hi − lo), 0, 1)`;
+- the residual entering that layer is projected once with `residual_lambda · g`, because projecting writers alone cannot remove what earlier layers already wrote; the writers of that layer and later ones use `lambda · g`;
+- with `latch`, each request keeps the gate of its last prompt token for its whole generation.
+
+`lo` and `hi` depend on the model, the direction and the layer; pick them from the scores of harmful and harmless prompts at that layer. Add the block with:
+
+```bash
+fp4local-abliterate <base checkpoint> <output dir> --direction v.safetensors --lambda 1.75 \
+  --gate-layer 13 --gate-lo 0.3 --gate-hi 0.4 --source "where the direction came from"
+```
+
+which writes
+
+```json
+"abliteration_config": {"lambda": 1.75, "direction": [...], "source": "...",
+  "gate": {"layer": 13, "lo": 0.3, "hi": 0.4, "latch": true, "residual_lambda": 1.75}}
+```
+
+`--gate-residual-lambda` defaults to `--lambda`; `--no-gate-latch` gates each token on its own score instead.
+
+The latch tracks requests by their linear-attention state slot, so a gated checkpoint must be served with
+
+```bash
+vllm serve <output dir> --no-enable-prefix-caching --enforce-eager
+```
+
+and without speculative decoding or pipeline parallelism. The plugin refuses to start otherwise. Gating is implemented for Qwen4Exp only, and not for its MTP draft.
+
+At startup the gated model logs one more line before the usual one:
+
+```
+Abliteration gate on AbliteratedQwen4ExpForConditionalGeneration: layer 13, ramp 0.3..0.4, latch True, residual lambda 1.75
+Abliteration on AbliteratedQwen4ExpForConditionalGeneration: lambda 1.75, ... residual writes in ... layers
+```
+
+To log how many requests the latch turned on, set `FP4LOCAL_ABLITERATION_LATCH_LOG_EVERY=<n>`; every n-th forward pass then logs a line `abliteration gate latch: call=... reqs=... kept=... on=... tokens=...`.
+
 ### Architectures
 
 | vLLM architecture | Models | Tested with |
 |---|---|---|
-| Qwen4Exp (`Qwen4ExpForCausalLM`, `Qwen4ExpForConditionalGeneration`, `Qwen4ExpMTP`) | Qwen3.8-Flash-Next family | `nvidia/Qwen3.8-Flash-Next-FP4-Local` on vLLM 0.32.1rc1.dev467 (nightly), sm_80, tensor parallel, MTP on |
-
-Loading does not depend on this list; GLM-5.3-Flash-FP4-Local, for example, loads but has no abliteration entry yet.
+| Qwen4Exp (`Qwen4ExpForCausalLM`, `Qwen4ExpForConditionalGeneration`, `Qwen4ExpMTP`) | Qwen3.8-Flash-Next, Qwen4-35B-A3B | `nvidia/Qwen3.8-Flash-Next-FP4-Local` on vLLM 0.32.1rc1.dev467 (nightly), sm_80, tensor parallel, MTP on <br>gate with latch: a Qwen4-35B-A3B NVFP4 checkpoint on vLLM 0.35.0rc1.dev460, sm_80 |
 
 Each architecture is one entry in [`adapters.py`](https://github.com/lesj0610/fp4local-abliterated/blob/main/src/fp4local_abliterated/adapters.py): the vLLM module that defines it, the decoder layer class, and which submodules write into the residual stream. Everything else is shared. The plugin registers an `Abliterated<Arch>` subclass for every listed architecture through `ModelRegistry`, and attaches forward hooks after vLLM builds the model.
 
@@ -84,6 +109,8 @@ To add an architecture, list its residual writers (embedding, attention output, 
 The direction used for [lesj0610/Qwen3.8-Flash-Next-FP4-Local-Abliterated](https://huggingface.co/lesj0610/Qwen3.8-Flash-Next-FP4-Local-Abliterated) was not captured by us. It is the direction of [windowsxp811203/Qwen3.8-Flash-Next-Abliterated](https://huggingface.co/windowsxp811203/Qwen3.8-Flash-Next-Abliterated), a bf16 weight-edited build of the same base model, recovered exactly from the difference between its edited and original weights (the difference is rank-1). Their model card describes how it was captured: difference of mean residual activations on harmful and harmless prompts, after 37 of the 48 decoder layers. The method is from Arditi et al., [Refusal in Language Models Is Mediated by a Single Direction](https://arxiv.org/abs/2406.11717) (2024).
 
 ## Serving Qwen3.8-Flash-Next-FP4-Local
+
+The checkpoint needs a vLLM build that reads FP4-Local (see above).
 
 ```bash
 vllm serve <checkpoint> \
@@ -101,8 +128,8 @@ With `--tensor-parallel-size` above 1, add `--mm-encoder-tp-mode data`. The visi
 pytest tests/
 ```
 
-The CSF, shard lookup and CLI tests run on CPU. The projection tests need a CUDA GPU.
+The CLI tests run on CPU. The abliteration tests need a CUDA GPU and are skipped without one.
 
 ## License
 
-Apache-2.0. `csf_scales.py` is adapted from vLLM (Apache-2.0).
+Apache-2.0.
