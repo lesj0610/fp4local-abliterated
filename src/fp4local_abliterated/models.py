@@ -7,7 +7,7 @@ and they subclass whatever class vLLM itself resolves for the platform.
 
 import importlib
 
-from .ablation import attach_abliteration
+from .ablation import GATE_KEY, attach_abliteration
 from .adapters import find_adapter
 
 PREFIX = "Abliterated"
@@ -25,6 +25,22 @@ def __getattr__(name: str):
             self, vllm_config.model_config.hf_config, adapter, vllm_config
         )
 
-    cls = type(name, (base,), {"__init__": __init__, "__module__": __name__})
+    def forward(self, *args, **kwargs):
+        # Pipeline parallelism: carry the abliteration gate between stages.
+        gate = getattr(self, "ablit_gate", None)
+        received = kwargs.get("intermediate_tensors")
+        if gate is not None and received is not None and GATE_KEY in received.tensors:
+            gate.receive(received[GATE_KEY])
+        output = base.forward(self, *args, **kwargs)
+        tensors = getattr(output, "tensors", None)
+        if gate is not None and isinstance(tensors, dict) and "hidden_states" in tensors:
+            tensors[GATE_KEY] = gate.send(tensors["hidden_states"].shape[0])
+        return output
+
+    cls = type(
+        name,
+        (base,),
+        {"__init__": __init__, "forward": forward, "__module__": __name__},
+    )
     globals()[name] = cls
     return cls

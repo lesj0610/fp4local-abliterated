@@ -77,13 +77,15 @@ which writes
 
 `--gate-residual-lambda` defaults to `--lambda`; `--no-gate-latch` gates each token on its own score instead.
 
-The latch tracks requests by their linear-attention state slot, so a gated checkpoint must be served with
+A gated checkpoint is served like any other: prefix caching, CUDA graphs, speculative decoding (MTP included) and pipeline parallelism all work. The latch keys requests by the model runner's request slot and runs only fixed-size tensor ops on preallocated buffers, so a captured CUDA graph replays it correctly. A few details follow from that:
 
-```bash
-vllm serve <output dir> --no-enable-prefix-caching --enforce-eager
-```
+- with prefix caching, the prompt's last token is always recomputed, so a new request still sets its own latch; KV reused from an earlier prompt carries the gate that prompt had when it was first computed;
+- tokens being verified for speculative decoding are generated tokens and read the request's latch;
+- a preempted request that resumes without recomputing any prompt token takes the gate of the last token of its first chunk;
+- pipeline parallelism passes the gate from the stage that computes it to the later stages;
+- the MTP draft model runs unprojected; the target model still checks every draft token, so this can only change the acceptance rate, not the output.
 
-and without speculative decoding or pipeline parallelism. The plugin refuses to start otherwise. Gating is implemented for Qwen4Exp only, and not for its MTP draft.
+Gating is implemented for Qwen4Exp only.
 
 At startup the gated model logs one more line before the usual one:
 
@@ -92,13 +94,13 @@ Abliteration gate on AbliteratedQwen4ExpForConditionalGeneration: layer 13, ramp
 Abliteration on AbliteratedQwen4ExpForConditionalGeneration: lambda 1.75, ... residual writes in ... layers
 ```
 
-To log how many requests the latch turned on, set `FP4LOCAL_ABLITERATION_LATCH_LOG_EVERY=<n>`; every n-th forward pass then logs a line `abliteration gate latch: call=... reqs=... kept=... on=... tokens=...`.
+The first three forward passes log a line `abliteration gate latch: call=... reqs=... set=... on=...` (requests in the batch, latches set in this pass, requests with the latch on). To keep logging, set `FP4LOCAL_ABLITERATION_LATCH_LOG_EVERY=<n>` to log every n-th pass as well.
 
 ### Architectures
 
 | vLLM architecture | Models | Tested with |
 |---|---|---|
-| Qwen4Exp (`Qwen4ExpForCausalLM`, `Qwen4ExpForConditionalGeneration`, `Qwen4ExpMTP`) | Qwen3.8-Flash-Next, Qwen4-35B-A3B | `nvidia/Qwen3.8-Flash-Next-FP4-Local` on vLLM 0.32.1rc1.dev467 (nightly), sm_80, tensor parallel, MTP on <br>gate with latch: a Qwen4-35B-A3B NVFP4 checkpoint on vLLM 0.35.0rc1.dev460, sm_80 |
+| Qwen4Exp (`Qwen4ExpForCausalLM`, `Qwen4ExpForConditionalGeneration`, `Qwen4ExpMTP`) | Qwen3.8-Flash-Next, Qwen4-35B-A3B | `nvidia/Qwen3.8-Flash-Next-FP4-Local` on vLLM 0.32.1rc1.dev467 (nightly), sm_80, tensor parallel, MTP on <br>gate with latch: a Qwen4-35B-A3B NVFP4 checkpoint on vLLM 0.35.0rc1.dev460, sm_80, with prefix caching and CUDA graphs on, with MTP, and with pipeline parallel size 2 |
 
 Each architecture is one entry in [`adapters.py`](https://github.com/lesj0610/fp4local-abliterated/blob/main/src/fp4local_abliterated/adapters.py): the vLLM module that defines it, the decoder layer class, and which submodules write into the residual stream. Everything else is shared. The plugin registers an `Abliterated<Arch>` subclass for every listed architecture through `ModelRegistry`, and attaches forward hooks after vLLM builds the model.
 

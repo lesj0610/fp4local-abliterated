@@ -107,14 +107,6 @@ def test_gated_rows_scale_lambda():
     assert torch.equal(out[0], x[0])
 
 
-def _metadata(query_start_loc, slots):
-    return SimpleNamespace(
-        non_spec_query_start_loc=torch.tensor(query_start_loc, device="cuda"),
-        non_spec_state_indices_tensor=torch.tensor(slots, device="cuda"),
-        num_spec_decodes=0,
-    )
-
-
 def test_gate_ramp_and_residual_projection():
     hidden, streams = 8, 2
     v = torch.zeros(hidden, device="cuda")
@@ -130,32 +122,100 @@ def test_gate_ramp_and_residual_projection():
     assert torch.equal(out[:, 1:hidden], residual[:, 1:hidden])
 
 
-def test_latch_holds_the_last_prompt_token_gate(monkeypatch):
-    hidden = 8
-    v = torch.zeros(hidden, device="cuda")
-    v[0] = 1.0
-    gate = Gate({"layer": 0, "lo": 0.0, "hi": 1.0, "latch": True})
-    step = {}
-    monkeypatch.setattr(gate, "_metadata", lambda: step["md"])
+def _run_gate(gate, v, scores, positions):
+    residual = torch.zeros(len(scores), v.numel(), device="cuda")
+    residual[:, 0] = torch.tensor(scores, device="cuda")
+    gate.enter(residual, torch.tensor(positions, device="cuda"), v)
+    return gate.g.tolist()
 
-    def run(scores, positions):
-        residual = torch.zeros(len(scores), hidden, device="cuda")
-        residual[:, 0] = torch.tensor(scores, device="cuda")
-        gate.enter(residual, torch.tensor(positions, device="cuda"), v)
-        return gate.g.tolist()
+
+def _stage(gate, query_start_loc, slots, prompt_lens, fresh=()):
+    cuda = {"device": "cuda", "dtype": torch.long}
+    gate.stage(
+        torch.tensor(query_start_loc, **cuda),
+        torch.tensor(slots, **cuda),
+        torch.tensor(prompt_lens, **cuda),
+        torch.tensor(fresh, **cuda),
+    )
+
+
+def test_latch_holds_the_last_prompt_token_gate():
+    v = torch.zeros(8, device="cuda")
+    v[0] = 1.0
+    gate = Gate({"layer": 0, "lo": 0.0, "hi": 1.0, "latch": True}, max_tokens=16, max_reqs=8)
+    run = lambda scores, positions: _run_gate(gate, v, scores, positions)  # noqa: E731
 
     # Prefill: request in slot 3 (prompt ends on a scoring token), slot 5 (does not).
-    step["md"] = _metadata([0, 3, 5], [3, 5])
+    _stage(gate, [0, 3, 5], [3, 5], [3, 2], fresh=[0, 1])
     assert run([0.0, 0.0, 1.0, 1.0, 0.0], [0, 1, 2, 0, 1]) == [1.0] * 3 + [0.0] * 2
-    # Decode: generated tokens keep their request's gate whatever they score.
-    step["md"] = _metadata([0, 1, 2], [3, 5])
-    assert run([0.0, 1.0], [3, 2]) == [1.0, 0.0]
-    # A new request reusing slot 3 latches its own gate.
-    step["md"] = _metadata([0, 2, 3], [3, 5])
-    assert run([1.0, 0.0, 1.0], [0, 1, 3]) == [0.0, 0.0, 0.0]
-    # Dummy runs without metadata get gate 0.
-    step["md"] = None
+    # Decode, padded to 4 tokens: generated tokens keep their request's gate.
+    _stage(gate, [0, 1, 2], [3, 5], [3, 2])
+    assert run([0.0, 1.0, 1.0, 1.0], [3, 2, 0, 0]) == [1.0, 0.0, 0.0, 0.0]
+    # Speculative verification: three tokens per request, still generated tokens.
+    _stage(gate, [0, 3, 6], [5, 3], [2, 3])
+    assert run([1.0] * 3 + [0.0] * 3, [3, 4, 5, 4, 5, 6]) == [0.0] * 3 + [1.0] * 3
+    # A new request in slot 3 whose cached prefix ends before its last prompt
+    # token (prefix caching): the chunk latches its last prompt token, and a
+    # generated token scheduled with it (placeholder draft) keeps that gate.
+    _stage(gate, [0, 3], [3], [6], fresh=[0])
+    assert run([1.0, 0.0, 1.0], [4, 5, 6]) == [0.0, 0.0, 0.0]
+    # A chunked prompt: the first chunk's gate, then the last prompt token's.
+    _stage(gate, [0, 2], [1], [4], fresh=[0])
+    assert run([0.0, 1.0], [0, 1]) == [1.0, 1.0]
+    _stage(gate, [0, 2], [1], [4])
+    assert run([1.0, 0.0], [2, 3]) == [0.0, 0.0]
+    _stage(gate, [0, 1], [1], [4])
+    assert run([1.0], [4]) == [0.0]
+    # A resumed request past its prompt latches the gate of its last token.
+    _stage(gate, [0, 2], [6], [1], fresh=[0])
+    assert run([0.0, 1.0], [7, 8]) == [1.0, 1.0]
+    # Dummy runs: no rows, gate 0, latches untouched.
+    gate.clear()
     assert run([1.0, 1.0], [0, 1]) == [0.0, 0.0]
+    _stage(gate, [0, 1], [5], [2])
+    assert run([1.0], [9]) == [0.0]
+
+
+def test_gate_buffers_allocated_in_inference_mode_update_outside():
+    # vLLM's first forward runs under inference mode, its warm-up runs do not.
+    v = torch.zeros(8, device="cuda")
+    v[0] = 1.0
+    gate = Gate({"layer": 0, "lo": 0.0, "hi": 1.0, "latch": True}, max_tokens=16, max_reqs=8)
+    with torch.inference_mode():
+        _stage(gate, [0, 2], [3], [2], fresh=[0])
+        assert _run_gate(gate, v, [0.0, 1.0], [0, 1]) == [1.0, 1.0]
+    gate.clear()
+    _stage(gate, [0, 1], [3], [2])
+    assert _run_gate(gate, v, [0.0], [2]) == [1.0]
+
+
+def test_latch_replays_in_a_cuda_graph():
+    v = torch.zeros(8, device="cuda")
+    v[0] = 1.0
+    gate = Gate({"layer": 0, "lo": 0.0, "hi": 1.0, "latch": True}, max_tokens=16, max_reqs=8)
+    residual = torch.zeros(4, 8, device="cuda")
+    positions = torch.zeros(4, dtype=torch.long, device="cuda")
+    gate.clear()
+    gate.allocate(residual.device)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        gate.enter(residual, positions, v)  # warm up
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            gate.enter(residual, positions, v)
+    torch.cuda.current_stream().wait_stream(stream)
+
+    def replay(scores, pos):
+        residual[:, 0] = torch.tensor(scores, device="cuda")
+        positions.copy_(torch.tensor(pos, device="cuda"))
+        graph.replay()
+        return gate.g_buf[:4].tolist()
+
+    _stage(gate, [0, 2, 4], [2, 6], [2, 2], fresh=[0, 1])
+    assert replay([0.0, 1.0, 1.0, 0.0], [0, 1, 0, 1]) == [1.0, 1.0, 0.0, 0.0]
+    _stage(gate, [0, 1, 2], [6, 2], [2, 2])
+    assert replay([1.0, 0.0, 1.0, 1.0], [2, 2, 0, 0]) == [0.0, 1.0, 0.0, 0.0]
 
 
 class GatedResidual(nn.Module):
@@ -209,24 +269,36 @@ def test_gate_hooks_follow_the_gate_layer():
         assert write[:, 0].abs().max() < 0.05
 
 
-@pytest.mark.parametrize(
-    "setting, message",
-    [
-        ({"enable_prefix_caching": True}, "--no-enable-prefix-caching"),
-        ({"enforce_eager": False}, "--enforce-eager"),
-        ({"speculative_config": object()}, "--speculative-config"),
-    ],
-)
-def test_gate_refuses_unsupported_serving(setting, message):
-    vllm_config = SimpleNamespace(
-        cache_config=SimpleNamespace(enable_prefix_caching=setting.get("enable_prefix_caching", False)),
-        model_config=SimpleNamespace(enforce_eager=setting.get("enforce_eager", True)),
-        speculative_config=setting.get("speculative_config"),
-        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+def _vllm_config(**kw):
+    return SimpleNamespace(
+        cache_config=SimpleNamespace(enable_prefix_caching=True),
+        model_config=SimpleNamespace(enforce_eager=False),
+        speculative_config=object(),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=64, max_num_seqs=4),
+        compilation_config=SimpleNamespace(max_cudagraph_capture_size=32),
+        parallel_config=SimpleNamespace(pipeline_parallel_size=kw.get("pp", 1)),
     )
+
+
+def test_gate_serves_with_default_features():
     config = SimpleNamespace(
         abliteration_config={"direction": [1.0, 0.0], "lambda": 1.0,
                              "gate": {"layer": 0, "lo": 0.0, "hi": 1.0}}
     )
-    with pytest.raises(ValueError, match=message):
-        attach_abliteration(GatedModel(2, 1), config, QWEN4EXP, vllm_config)
+    model = GatedModel(2, 1)
+    attach_abliteration(model, config, QWEN4EXP, _vllm_config())
+    assert model.ablit_gate.max_tokens == 64 and model.ablit_gate.max_reqs == 4
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    assert GPUModelRunner._fp4local_abliteration_gate
+
+
+def test_gate_leaves_a_draft_model_unprojected():
+    config = SimpleNamespace(
+        abliteration_config={"direction": [1.0, 0.0], "lambda": 1.0,
+                             "gate": {"layer": 0, "lo": 0.0, "hi": 1.0}}
+    )
+    draft = type("Qwen4ExpMTP", (GatedModel,), {})(2, 1)
+    attach_abliteration(draft, config, QWEN4EXP, _vllm_config())
+    assert not hasattr(draft, "ablit_gate")
+    assert not draft.layers[0].mlp._forward_hooks
