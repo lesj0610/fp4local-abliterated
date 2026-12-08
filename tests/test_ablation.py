@@ -302,3 +302,20 @@ def test_gate_leaves_a_draft_model_unprojected():
     attach_abliteration(draft, config, QWEN4EXP, _vllm_config())
     assert not hasattr(draft, "ablit_gate")
     assert not draft.layers[0].mlp._forward_hooks
+
+
+@pytest.mark.parametrize(
+    "version,ok",
+    [("0.32.0", False), ("0.32.1rc0", True), ("0.35.0rc1.dev460+g31ab6299e", True)],
+)
+def test_vllm_version_check(monkeypatch, version, ok):
+    import vllm
+
+    from fp4local_abliterated.ablation import _check_vllm_version
+
+    monkeypatch.setattr(vllm, "__version__", version)
+    if ok:
+        _check_vllm_version()
+    else:
+        with pytest.raises(RuntimeError, match="0.32.1rc0 or newer"):
+            _check_vllm_version()

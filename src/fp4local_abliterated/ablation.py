@@ -408,12 +408,34 @@ def _gate_sizes(vllm_config) -> dict:
     return {"max_tokens": max(tokens, capture or 0), "max_reqs": scheduler.max_num_seqs}
 
 
+# 0.32.0 has no NVFP4 PLE tables (vllm-project/vllm#56273), which the NVFP4
+# Qwen4Exp checkpoints this was tested with use. Checked here rather than
+# declared as a dependency, so installing the plugin never makes the resolver
+# replace packages of an existing vLLM install.
+MIN_VLLM = "0.32.1rc0"
+
+
+def _check_vllm_version() -> None:
+    import vllm
+    from packaging.version import InvalidVersion, Version
+
+    try:
+        too_old = Version(vllm.__version__) < Version(MIN_VLLM)
+    except InvalidVersion:
+        return
+    if too_old:
+        raise RuntimeError(
+            f"abliteration needs vLLM {MIN_VLLM} or newer, found {vllm.__version__}"
+        )
+
+
 def attach_abliteration(
     model: nn.Module, hf_config, adapter: Adapter, vllm_config=None
 ) -> None:
     config = getattr(hf_config, "abliteration_config", None)
     if config is None:
         return
+    _check_vllm_version()
     lam = float(config["lambda"])
     direction = torch.tensor(config["direction"], dtype=torch.float32)
     model.register_buffer(

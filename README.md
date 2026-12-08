@@ -4,7 +4,7 @@ A vLLM plugin that removes a refusal direction at inference time, so a quantized
 
 ## Requirements
 
-vLLM 0.32.1rc0 or newer, declared as a dependency. Qwen4Exp checkpoints that store their PLE table in NVFP4 need vLLM pull request #56273, which 0.32.0 predates. For a custom vLLM build whose version string does not satisfy the requirement, install the plugin with `--no-deps`.
+vLLM 0.32.1rc0 or newer. Qwen4Exp checkpoints that store their PLE table in NVFP4 need vLLM pull request #56273, which 0.32.0 predates. vLLM is not declared as a dependency, so installing the plugin leaves an existing vLLM install and its packages as they are; the version is checked when a checkpoint with `abliteration_config` is loaded.
 
 ```bash
 pip install fp4local-abliterated
