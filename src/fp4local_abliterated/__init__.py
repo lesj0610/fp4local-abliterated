@@ -12,6 +12,10 @@ def register() -> None:
     from vllm import ModelRegistry
 
     from .models import PREFIX
+    from .scheduler import install_scheduler_hooks
+
+    # Engine-core process: key the prefix cache by gate for latched checkpoints.
+    install_scheduler_hooks()
 
     for adapter in ADAPTERS:
         for arch in adapter.architectures:

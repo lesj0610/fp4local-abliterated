@@ -77,13 +77,13 @@ which writes
 
 `--gate-residual-lambda` defaults to `--lambda`; `--no-gate-latch` gates each token on its own score instead.
 
-A gated checkpoint is served like any other: prefix caching, CUDA graphs, speculative decoding (MTP included) and pipeline parallelism all work. The latch keys requests by the model runner's request slot and runs only fixed-size tensor ops on preallocated buffers, so a captured CUDA graph replays it correctly. A few details follow from that:
+A gated checkpoint is served like any other: prefix caching (hybrid attention and Mamba groups included), CUDA graphs, speculative decoding (MTP included), preemption and pipeline parallelism all work, and a request's tokens get the same gate however its prompt is split into chunks or found in the prefix cache. The plugin keeps that true on both sides of vLLM:
 
-- with prefix caching, the prompt's last token is always recomputed, so a new request still sets its own latch; KV reused from an earlier prompt carries the gate that prompt had when it was first computed;
-- tokens being verified for speculative decoding are generated tokens and read the request's latch;
-- a preempted request that resumes without recomputing any prompt token takes the gate of the last token of its first chunk;
+- the scheduler keys a gated request's prefix-cache blocks by the gate the request applied, so a request only reuses KV computed under the gate it will apply; a new prompt either runs whole in one step (and applies the gate of its last token) or applies the gate of the cached prefix it starts from, and the model runner reports the gate its last prompt token scored. When that differs from the gate applied, the scheduler recomputes the request with the reported gate before any token is returned;
+- tokens being verified for speculative decoding are generated tokens and take the request's gate;
 - pipeline parallelism passes the gate from the stage that computes it to the later stages;
-- the MTP draft model runs unprojected; the target model still checks every draft token, so this can only change the acceptance rate, not the output.
+- the MTP draft model runs unprojected; the target model still checks every draft token, so this can only change the acceptance rate, not the output;
+- gated requests are hidden from KV connectors (no external KV is loaded into or saved from them).
 
 Gating is implemented for Qwen4Exp only.
 
@@ -94,7 +94,7 @@ Abliteration gate on AbliteratedQwen4ExpForConditionalGeneration: layer 13, ramp
 Abliteration on AbliteratedQwen4ExpForConditionalGeneration: lambda 1.75, ... residual writes in ... layers
 ```
 
-The first three forward passes log a line `abliteration gate latch: call=... reqs=... set=... on=...` (requests in the batch, latches set in this pass, requests with the latch on). To keep logging, set `FP4LOCAL_ABLITERATION_LATCH_LOG_EVERY=<n>` to log every n-th pass as well.
+The first three forward passes log a line `abliteration gate latch: call=... reqs=... last_prompt=... on=...` (requests in the batch, last prompt tokens in this pass, requests with the gate on). To keep logging, set `FP4LOCAL_ABLITERATION_LATCH_LOG_EVERY=<n>` to log every n-th pass as well.
 
 ### Architectures
 

@@ -7,7 +7,7 @@ and they subclass whatever class vLLM itself resolves for the platform.
 
 import importlib
 
-from .ablation import GATE_KEY, attach_abliteration
+from .ablation import GATE_KEY, RAW_KEY, attach_abliteration
 from .adapters import find_adapter
 
 PREFIX = "Abliterated"
@@ -30,11 +30,13 @@ def __getattr__(name: str):
         gate = getattr(self, "ablit_gate", None)
         received = kwargs.get("intermediate_tensors")
         if gate is not None and received is not None and GATE_KEY in received.tensors:
-            gate.receive(received[GATE_KEY])
+            gate.receive(received[GATE_KEY], received.tensors.get(RAW_KEY))
         output = base.forward(self, *args, **kwargs)
         tensors = getattr(output, "tensors", None)
         if gate is not None and isinstance(tensors, dict) and "hidden_states" in tensors:
-            tensors[GATE_KEY] = gate.send(tensors["hidden_states"].shape[0])
+            tensors[GATE_KEY], tensors[RAW_KEY] = gate.send(
+                tensors["hidden_states"].shape[0]
+            )
         return output
 
     cls = type(

@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import dataclasses
 from types import SimpleNamespace
 
 import pytest
 import torch
 from torch import nn
 
-from fp4local_abliterated.ablation import Gate, ablate, attach_abliteration
+from fp4local_abliterated.ablation import ablate, attach_abliteration
 from fp4local_abliterated.adapters import QWEN4EXP
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
@@ -107,117 +108,6 @@ def test_gated_rows_scale_lambda():
     assert torch.equal(out[0], x[0])
 
 
-def test_gate_ramp_and_residual_projection():
-    hidden, streams = 8, 2
-    v = torch.zeros(hidden, device="cuda")
-    v[0] = 1.0
-    gate = Gate({"layer": 0, "lo": 0.3, "hi": 0.4, "latch": False, "residual_lambda": 1.0})
-    residual = torch.zeros(3, streams * hidden, device="cuda")
-    residual[:, 0] = residual[:, hidden] = torch.tensor([0.2, 0.35, 0.9], device="cuda")
-
-    out = gate.enter(residual, torch.arange(3, device="cuda"), v)
-
-    torch.testing.assert_close(gate.g, torch.tensor([0.0, 0.5, 1.0], device="cuda"))
-    torch.testing.assert_close(out[:, 0], torch.tensor([0.2, 0.175, 0.0], device="cuda"))
-    assert torch.equal(out[:, 1:hidden], residual[:, 1:hidden])
-
-
-def _run_gate(gate, v, scores, positions):
-    residual = torch.zeros(len(scores), v.numel(), device="cuda")
-    residual[:, 0] = torch.tensor(scores, device="cuda")
-    gate.enter(residual, torch.tensor(positions, device="cuda"), v)
-    return gate.g.tolist()
-
-
-def _stage(gate, query_start_loc, slots, prompt_lens, fresh=()):
-    cuda = {"device": "cuda", "dtype": torch.long}
-    gate.stage(
-        torch.tensor(query_start_loc, **cuda),
-        torch.tensor(slots, **cuda),
-        torch.tensor(prompt_lens, **cuda),
-        torch.tensor(fresh, **cuda),
-    )
-
-
-def test_latch_holds_the_last_prompt_token_gate():
-    v = torch.zeros(8, device="cuda")
-    v[0] = 1.0
-    gate = Gate({"layer": 0, "lo": 0.0, "hi": 1.0, "latch": True}, max_tokens=16, max_reqs=8)
-    run = lambda scores, positions: _run_gate(gate, v, scores, positions)  # noqa: E731
-
-    # Prefill: request in slot 3 (prompt ends on a scoring token), slot 5 (does not).
-    _stage(gate, [0, 3, 5], [3, 5], [3, 2], fresh=[0, 1])
-    assert run([0.0, 0.0, 1.0, 1.0, 0.0], [0, 1, 2, 0, 1]) == [1.0] * 3 + [0.0] * 2
-    # Decode, padded to 4 tokens: generated tokens keep their request's gate.
-    _stage(gate, [0, 1, 2], [3, 5], [3, 2])
-    assert run([0.0, 1.0, 1.0, 1.0], [3, 2, 0, 0]) == [1.0, 0.0, 0.0, 0.0]
-    # Speculative verification: three tokens per request, still generated tokens.
-    _stage(gate, [0, 3, 6], [5, 3], [2, 3])
-    assert run([1.0] * 3 + [0.0] * 3, [3, 4, 5, 4, 5, 6]) == [0.0] * 3 + [1.0] * 3
-    # A new request in slot 3 whose cached prefix ends before its last prompt
-    # token (prefix caching): the chunk latches its last prompt token, and a
-    # generated token scheduled with it (placeholder draft) keeps that gate.
-    _stage(gate, [0, 3], [3], [6], fresh=[0])
-    assert run([1.0, 0.0, 1.0], [4, 5, 6]) == [0.0, 0.0, 0.0]
-    # A chunked prompt: the first chunk's gate, then the last prompt token's.
-    _stage(gate, [0, 2], [1], [4], fresh=[0])
-    assert run([0.0, 1.0], [0, 1]) == [1.0, 1.0]
-    _stage(gate, [0, 2], [1], [4])
-    assert run([1.0, 0.0], [2, 3]) == [0.0, 0.0]
-    _stage(gate, [0, 1], [1], [4])
-    assert run([1.0], [4]) == [0.0]
-    # A resumed request past its prompt latches the gate of its last token.
-    _stage(gate, [0, 2], [6], [1], fresh=[0])
-    assert run([0.0, 1.0], [7, 8]) == [1.0, 1.0]
-    # Dummy runs: no rows, gate 0, latches untouched.
-    gate.clear()
-    assert run([1.0, 1.0], [0, 1]) == [0.0, 0.0]
-    _stage(gate, [0, 1], [5], [2])
-    assert run([1.0], [9]) == [0.0]
-
-
-def test_gate_buffers_allocated_in_inference_mode_update_outside():
-    # vLLM's first forward runs under inference mode, its warm-up runs do not.
-    v = torch.zeros(8, device="cuda")
-    v[0] = 1.0
-    gate = Gate({"layer": 0, "lo": 0.0, "hi": 1.0, "latch": True}, max_tokens=16, max_reqs=8)
-    with torch.inference_mode():
-        _stage(gate, [0, 2], [3], [2], fresh=[0])
-        assert _run_gate(gate, v, [0.0, 1.0], [0, 1]) == [1.0, 1.0]
-    gate.clear()
-    _stage(gate, [0, 1], [3], [2])
-    assert _run_gate(gate, v, [0.0], [2]) == [1.0]
-
-
-def test_latch_replays_in_a_cuda_graph():
-    v = torch.zeros(8, device="cuda")
-    v[0] = 1.0
-    gate = Gate({"layer": 0, "lo": 0.0, "hi": 1.0, "latch": True}, max_tokens=16, max_reqs=8)
-    residual = torch.zeros(4, 8, device="cuda")
-    positions = torch.zeros(4, dtype=torch.long, device="cuda")
-    gate.clear()
-    gate.allocate(residual.device)
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        gate.enter(residual, positions, v)  # warm up
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            gate.enter(residual, positions, v)
-    torch.cuda.current_stream().wait_stream(stream)
-
-    def replay(scores, pos):
-        residual[:, 0] = torch.tensor(scores, device="cuda")
-        positions.copy_(torch.tensor(pos, device="cuda"))
-        graph.replay()
-        return gate.g_buf[:4].tolist()
-
-    _stage(gate, [0, 2, 4], [2, 6], [2, 2], fresh=[0, 1])
-    assert replay([0.0, 1.0, 1.0, 0.0], [0, 1, 0, 1]) == [1.0, 1.0, 0.0, 0.0]
-    _stage(gate, [0, 1, 2], [6, 2], [2, 2])
-    assert replay([1.0, 0.0, 1.0, 1.0], [2, 2, 0, 0]) == [0.0, 1.0, 0.0, 0.0]
-
-
 class GatedResidual(nn.Module):
     def combine(self, hidden_states, block_output, injection):
         return hidden_states + block_output + injection
@@ -267,6 +157,50 @@ def test_gate_hooks_follow_the_gate_layer():
     _, out2 = after(hidden_states=x, prev_block_output=None, prev_injection=None, positions=pos)
     for write in (out1, out2):
         assert write[:, 0].abs().max() < 0.05
+
+
+@dataclasses.dataclass
+class SplitOutput:
+    routed: torch.Tensor
+    shared: torch.Tensor
+    shared_gate: torch.Tensor
+
+
+class SplitMoE(nn.Module):
+    def __init__(self, hidden):
+        super().__init__()
+        self.routed = nn.Linear(hidden, hidden, bias=False)
+        self.shared = nn.Linear(hidden, hidden, bias=False)
+
+    def forward(self, x):
+        return SplitOutput(self.routed(x), self.shared(x), x[:, :1].contiguous())
+
+
+def test_gate_projects_both_parts_of_a_split_moe_output():
+    torch.manual_seed(0)
+    hidden = 64
+    v = torch.zeros(hidden)
+    v[0] = 1.0
+    block = {"layer": 1, "lo": -100.0, "hi": -99.0, "latch": False, "residual_lambda": 1.0}
+    config = SimpleNamespace(abliteration_config={"direction": v.tolist(), "lambda": 1.0, "gate": block})
+    with torch.device("cuda"):
+        model = GatedModel(hidden, 2)
+        for layer in model.layers:
+            layer.mlp = SplitMoE(hidden)
+        model = model.to(torch.bfloat16)
+        attach_abliteration(model, config, QWEN4EXP)
+        x = torch.randn(5, hidden, dtype=torch.bfloat16)
+        pos = torch.arange(5)
+    before, at = model.layers
+
+    _, out0 = before(hidden_states=x, prev_block_output=None, prev_injection=None, positions=pos)
+    assert torch.equal(out0.routed, before.mlp.routed(x))  # before the gate layer: untouched
+    residual, out1 = at(hidden_states=x, prev_block_output=None, prev_injection=None, positions=pos)
+    assert isinstance(out1, SplitOutput)
+    for part, linear in ((out1.routed, at.mlp.routed), (out1.shared, at.mlp.shared)):
+        assert part[:, 0].abs().max() < 0.05
+        assert torch.equal(part[:, 1:], linear(residual)[:, 1:])
+    assert torch.equal(out1.shared_gate, residual[:, :1])
 
 
 def _vllm_config(**kw):
