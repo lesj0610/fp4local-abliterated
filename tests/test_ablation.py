@@ -159,6 +159,39 @@ def test_gate_hooks_follow_the_gate_layer():
         assert write[:, 0].abs().max() < 0.05
 
 
+def test_gate_keeps_the_layer_fold_when_it_does_not_project():
+    # A layer folds its pending block output itself (fused with its norm in
+    # vLLM); the gate must not fold it first, or a gate of 0 changes numerics.
+    torch.manual_seed(0)
+    hidden = 64
+    v = torch.zeros(hidden)
+    v[0] = 1.0
+    seen = []
+
+    class Fold(GatedResidual):
+        def combine(self, hidden_states, block_output, injection):
+            seen.append(block_output is not None)
+            return super().combine(hidden_states, block_output, injection)
+
+    block = {"layer": 1, "lo": 99.0, "hi": 100.0, "latch": False, "residual_lambda": 1.0}
+    config = SimpleNamespace(abliteration_config={"direction": v.tolist(), "lambda": 1.0, "gate": block})
+    with torch.device("cuda"):
+        model = GatedModel(hidden, 3).to(torch.bfloat16)
+        plain = GatedModel(hidden, 3).to(torch.bfloat16)
+        plain.load_state_dict(model.state_dict())
+        attach_abliteration(model, config, QWEN4EXP)
+        x = torch.randn(5, hidden, dtype=torch.bfloat16)
+        pos = torch.arange(5)
+    model.layers[1].attn_hyper_connection = Fold()
+    kw = dict(hidden_states=x, prev_block_output=x, prev_injection=x, positions=pos)
+    residual, out = model.layers[1](**kw)
+    ref_residual, ref_out = plain.layers[1](**kw)
+    # Gate 0: the gate scored a fold of its own and called the layer as given.
+    assert seen == [True, True]
+    assert torch.equal(residual, ref_residual)
+    assert torch.equal(out, ref_out)
+
+
 @dataclasses.dataclass
 class SplitOutput:
     routed: torch.Tensor
@@ -253,3 +286,89 @@ def test_vllm_version_check(monkeypatch, version, ok):
     else:
         with pytest.raises(RuntimeError, match="0.32.1rc0 or newer"):
             _check_vllm_version()
+
+
+def test_project_from_hooks_generated_tokens_from_the_earlier_layer():
+    torch.manual_seed(0)
+    hidden = 64
+    v = torch.zeros(hidden)
+    v[0] = 1.0
+    block = {"layer": 2, "lo": -100.0, "hi": -99.0, "latch": True, "project_from": 1,
+             "residual_lambda": 1.0}
+    config = SimpleNamespace(abliteration_config={"direction": v.tolist(), "lambda": 1.0, "gate": block})
+    with torch.device("cuda"):
+        model = GatedModel(hidden, 4).to(torch.bfloat16)
+        attach_abliteration(model, config, QWEN4EXP)
+        x = torch.randn(3, hidden, dtype=torch.bfloat16)
+        pos = torch.arange(3)
+        gate = model.ablit_gate
+        gate.allocate(x.device)
+        # One request decoding 3 tokens (speculative verification), gate 1.
+        long = {"dtype": torch.long}
+        gate.stage(torch.tensor([0, 3], **long), torch.tensor([0], **long),
+                   torch.tensor([[2], [2], [0]], **long), torch.zeros(1),
+                   torch.tensor([0], **long), torch.ones(1))
+    before, early, at, after = model.layers
+
+    _, out0 = before(hidden_states=x, prev_block_output=None, prev_injection=None, positions=pos)
+    assert torch.equal(out0, before.mlp(x))  # before project_from: untouched
+    residual, out1 = early(hidden_states=x, prev_block_output=None, prev_injection=None, positions=pos)
+    assert residual[:, 0].abs().max() < 0.05 and out1[:, 0].abs().max() < 0.05
+    residual, out2 = at(hidden_states=x, prev_block_output=None, prev_injection=None, positions=pos)
+    assert torch.equal(residual, x)  # projected at project_from, not again here
+    _, out3 = after(hidden_states=x, prev_block_output=None, prev_injection=None, positions=pos)
+    for write in (out2, out3):
+        assert write[:, 0].abs().max() < 0.05
+
+
+def test_project_from_splits_over_pipeline_stages(monkeypatch):
+    # PP=2 over 4 layers, project_from 1, gate layer 3. Stage 0 holds layers
+    # 0-1: it projects the residual at layer 1 and has no gate layer. Stage 1
+    # holds layers 2-3: its first layer gates its writers from the same row
+    # metadata without projecting the residual again, and the gate layer
+    # scores without a residual projection.
+    from fp4local_abliterated import ablation
+
+    torch.manual_seed(0)
+    hidden = 64
+    v = torch.zeros(hidden)
+    v[0] = 1.0
+    block = {"layer": 3, "lo": -100.0, "hi": -99.0, "latch": True, "project_from": 1,
+             "residual_lambda": 1.0}
+    config = SimpleNamespace(abliteration_config={"direction": v.tolist(), "lambda": 1.0, "gate": block})
+    long = {"dtype": torch.long}
+    stages = []
+    for local in ((0, 1), (2, 3)):
+        monkeypatch.setattr(ablation, "_GATES", [])
+        with torch.device("cuda"):
+            model = GatedModel(hidden, 4).to(torch.bfloat16)
+            for i in range(4):
+                if i not in local:
+                    model.layers[i] = PPMissingLayer()
+            model.make_empty_intermediate_tensors = lambda *a: None
+            attach_abliteration(model, config, QWEN4EXP, _vllm_config(pp=2))
+            gate = model.ablit_gate
+            gate.allocate(torch.device("cuda"))
+            # One request resent with x 1 (3 prompt tokens), the runner's staging.
+            gate.stage(torch.tensor([0, 3], **long), torch.tensor([0], **long),
+                       torch.tensor([[3], [0], [0]], **long), torch.ones(1),
+                       torch.tensor([0], **long), torch.ones(1))
+        stages.append(model)
+    with torch.device("cuda"):
+        x = torch.randn(3, hidden, dtype=torch.bfloat16)
+        pos = torch.arange(3)
+    kw = dict(prev_block_output=None, prev_injection=None, positions=pos)
+    l0, l1 = stages[0].layers[0], stages[0].layers[1]
+    _, out0 = l0(hidden_states=x, **kw)
+    assert torch.equal(out0, l0.mlp(x))  # before project_from: untouched
+    residual, out1 = l1(hidden_states=x, **kw)
+    assert residual[:, 0].abs().max() < 0.05 and out1[:, 0].abs().max() < 0.05
+    assert not stages[0].ablit_gate.has_layer
+    l2, l3 = stages[1].layers[2], stages[1].layers[3]
+    residual, out2 = l2(hidden_states=x, **kw)
+    assert torch.equal(residual, x)  # arrived projected: not projected again
+    assert out2[:, 0].abs().max() < 0.05
+    residual, out3 = l3(hidden_states=x, **kw)
+    assert torch.equal(residual, x) and out3[:, 0].abs().max() < 0.05
+    assert stages[1].ablit_gate.has_layer
+    assert stages[1].ablit_gate.raw_buf[:3].tolist() == [1.0] * 3

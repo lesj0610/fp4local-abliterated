@@ -226,6 +226,7 @@ def test_hybrid_shared_prefix_without_aligned_state_keys_by_its_class():
     coord = object.__new__(GateCoordinator)
     coord.s = SimpleNamespace(kv_cache_manager=km)
     coord.ns = "ns"
+    coord.split = False
     coord.registry = OrderedDict([(3, None), (5, None)])
     r = SimpleNamespace(
         _block_hasher=lambda r: [r._fp4la_ns[1]],
@@ -237,3 +238,280 @@ def test_hybrid_shared_prefix_without_aligned_state_keys_by_its_class():
     assert r.block_hashes == []
     hits[3] = (0, 0)
     assert coord._best_hit(r) is None
+
+
+def test_project_from_gates_every_token_before_the_gate_layer():
+    hidden = 8
+    v = _direction(hidden)
+    gate = Gate(
+        {"layer": 1, "lo": 0.0, "hi": 1.0, "latch": True, "project_from": 0, "residual_lambda": 1.0},
+        max_tokens=16,
+        max_reqs=8,
+    )
+
+    def early(n):
+        residual = torch.zeros(n, hidden, device=DEV)
+        residual[:, 0] = 1.0
+        # A later pipeline stage's first layer before the gate layer: same
+        # gates from the row metadata, residual left as it arrived.
+        gate.pre_buf.fill_(-1.0)
+        assert gate.early(residual, v, project=False) is residual
+        later = gate.pre_buf[:n].tolist()
+        out = gate.early(residual, v)
+        assert gate.pre_buf[:n].tolist() == later
+        return later, out[:, 0].tolist()
+
+    def enter(scores):
+        residual = torch.zeros(len(scores), hidden, device=DEV)
+        residual[:, 0] = torch.tensor(scores, device=DEV)
+        out = gate.enter(residual, torch.zeros(len(scores), **LONG), v)
+        assert torch.equal(out, residual)  # projected at project_from, not again
+        return gate.g_buf[: len(scores)].tolist()
+
+    # Two first passes (FRESH, x 0): every token takes x from project_from on,
+    # no latch at the gate layer; the last prompt tokens score g* 1 and 0, so
+    # the reports (used 0, g*) rewind the first request and pin the second.
+    _stage(gate, [0, 3, 5], [3, 5], [3, 2], [0, 0], fresh=[1, 1], new={3: 0.0, 5: 0.0})
+    assert early(5) == ([0.0] * 5, [1.0] * 5)
+    assert enter([0.0, 0.0, 1.0, 1.0, 0.0]) == [0.0] * 5
+    assert gate.raw_buf[2].item() == 1.0 and gate.raw_buf[4].item() == 0.0
+    assert gate.slot_g[3].item() == 0.0 and gate.slot_g[5].item() == 0.0
+    # The first request resent with g* (pinned) beside the second decoding,
+    # padded to 5 tokens: x for its prompt from project_from on.
+    _stage(gate, [0, 3, 4], [3, 5], [3, 2], [0, 2], x=[1.0, 0.0], new={3: 1.0})
+    assert early(5) == ([1.0] * 3 + [0.0] * 2, [0.0] * 3 + [1.0] * 2)
+    assert enter([0.0, 0.0, 1.0, 1.0, 1.0]) == [1.0] * 3 + [0.0] * 2
+    assert gate.slot_g[3].item() == 1.0
+    # Decode, padded to 4 tokens: generated tokens take their slot's gate.
+    _stage(gate, [0, 1, 2], [3, 5], [3, 2], [3, 2])
+    assert early(4) == ([1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 1.0, 1.0])
+    assert enter([1.0] * 4) == [1.0, 0.0, 0.0, 0.0]
+    # A request resent after a preemption: its prompt and recomputed generated
+    # token take the row's x, at project_from and at the gate layer.
+    _stage(gate, [0, 3], [6], [2], [0], x=[0.5], new={6: 0.5})
+    assert early(3) == ([0.5] * 3, [0.5] * 3)
+    assert enter([0.0, 1.0, 1.0]) == [0.5] * 3
+    assert gate.raw_buf[1].item() == 1.0 and gate.slot_g[6].item() == 0.5
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        {"layer": 1, "lo": 0.0, "hi": 1.0, "project_from": 2},
+        {"layer": 1, "lo": 0.0, "hi": 1.0, "project_from": 0, "latch": False},
+    ],
+)
+def test_project_from_must_precede_a_latched_gate(block):
+    with pytest.raises(ValueError):
+        Gate(block)
+
+
+def test_split_gate_looks_up_class_zero_only():
+    # project_from < layer: KV of a class x != 0 was projected before the gate
+    # layer, so a pass on it cannot score a clean g*.
+    from collections import OrderedDict
+    from types import SimpleNamespace
+
+    from fp4local_abliterated.report import g_to_bits
+    from fp4local_abliterated.scheduler import GateCoordinator
+
+    zero = g_to_bits(0.0)
+    hits = {3: (512, 0), zero: (0, 0)}
+    seen = []
+
+    def find_longest_cache_hit(block_hashes, max_len, num_tokens):
+        seen.append(block_hashes[0])
+        n, u = hits[block_hashes[0]]
+        return (), n, u
+
+    km = SimpleNamespace(
+        prefix_cache_lookup_enabled=lambda r: True,
+        coordinator=SimpleNamespace(find_longest_cache_hit=find_longest_cache_hit),
+    )
+    coord = object.__new__(GateCoordinator)
+    coord.s = SimpleNamespace(kv_cache_manager=km)
+    coord.ns = "ns"
+    coord.split = True
+    coord.registry = OrderedDict([(3, None)])
+    r = SimpleNamespace(
+        _block_hasher=lambda r: [r._fp4la_ns[1]],
+        block_hashes=[],
+        num_tokens=2000,
+        get_max_cache_hit_length=lambda m: 1999,
+    )
+    assert coord._best_hit(r) is None and seen == [zero]
+    hits[zero] = (256, 0)
+    assert coord._best_hit(r) == zero
+
+
+def _session_rig(split):
+    """A real vLLM scheduler (prefix caching on) with a GateCoordinator."""
+    vutils = pytest.importorskip("tests.v1.core.utils")
+    from vllm import SamplingParams
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+    from vllm.v1.outputs import ModelRunnerOutput
+    from vllm.v1.request import Request
+
+    from fp4local_abliterated.report import with_report
+    from fp4local_abliterated.scheduler import GateCoordinator, install_hasher
+
+    install_hasher()
+    init_none_hash(sha256)
+    sched = vutils.create_scheduler(enable_prefix_caching=True, block_size=16)
+    coord = GateCoordinator(sched, "ns", split=split)
+    hasher = get_request_block_hasher(16, sha256)
+
+    def request(tokens, rid="s", resumable=True):
+        return Request(request_id=rid, prompt_token_ids=list(tokens),
+                       sampling_params=SamplingParams(max_tokens=2, ignore_eos=True),
+                       pooling_params=None, block_hasher=hasher, resumable=resumable)
+
+    def step(token, report=None):
+        so = sched.schedule()
+        n = so.num_scheduled_tokens.get("s", 0)
+        out = ModelRunnerOutput(req_ids=["s"], sampled_token_ids=[[token]])
+        sched.update_from_output(so, with_report(out, report))
+        return so, n
+
+    return sched, coord, request, step
+
+
+@pytest.mark.parametrize("g_first, g_next", [(0.5, 0.5), (0.5, 0.0), (0.0, 0.5)])
+def test_split_session_update_rescores_the_extended_prompt(g_first, g_next):
+    # Split: KV of a class x != 0 was projected before the gate layer, so a
+    # session update on it frees its KV and reruns the extended prompt as a
+    # class 0 pass (FRESH: no class 0 KV is cached); that pass pins g* == 0 or
+    # rewinds with g*, reusing the cached class x prefix when g* == x.
+    from vllm.v1.request import RequestStatus
+
+    from fp4local_abliterated.report import ARG, FRESH, SPEC, g_to_bits
+
+    sched, coord, request, step = _session_rig(split=True)
+    zero, gf, gn = g_to_bits(0.0), g_to_bits(g_first), g_to_bits(g_next)
+    s = request(range(1, 41))
+    sched.add_request(s)
+    st = coord.state["s"]
+    assert (st.mode, st.x, st.tmp) == (FRESH, zero, True)
+    so, n = step(7, {"s": (0, zero, gf)})
+    assert n == 40
+    if g_first:
+        assert coord.cnt["rewind"] == 1 and st.pinned and st.x == gf
+        so, n = step(8)
+        assert n == 40 and "s" in [r.req_id for r in so.scheduled_new_reqs]
+    else:
+        assert coord.cnt["pin"] == 1 and st.pinned and st.x == zero
+    step(9)
+    assert s.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+    held = sched.kv_cache_manager.get_blocks("s").get_block_ids()[0]
+    assert held
+
+    sched.add_request(request(range(100, 120)))
+    meta = s.sampling_params.extra_args[ARG]
+    assert coord.cnt["session"] == 1 and not st.pinned and st.fail == 0
+    if g_first:
+        # Restarted as a new class 0 request; its class x blocks stay cached.
+        assert coord.cnt["session_restart"] == 1
+        assert s.num_computed_tokens == 0 and s.status == RequestStatus.WAITING
+        assert s.num_output_placeholders == 0 and s.num_stale_output_tokens == s.num_in_flight_tokens
+        assert (st.mode, st.x, st.tmp) == (FRESH, zero, True)
+        assert (meta["mode"], meta["x_bits"]) == (FRESH, zero)
+        assert not sched.kv_cache_manager.get_blocks("s").get_block_ids()[0]
+        probe = request(s.all_token_ids, rid="probe", resumable=False)
+        probe._fp4la_ns = ("ns", gf)
+        probe.block_hashes.clear()
+        probe.update_block_hashes()
+        assert sched.kv_cache_manager.get_computed_blocks(probe)[1] >= 32
+    else:
+        # Class 0: new tokens only, on the kept KV, reported as usual.
+        assert coord.cnt["session_restart"] == 0
+        assert s.num_computed_tokens > 0
+        assert (st.mode, st.x) == (SPEC, zero) and meta["x_bits"] == zero
+    total = s.num_tokens
+    so, n = step(10, {"s": (st.epoch, zero, gn)})
+    assert n == (total if g_first else total - 41) and "s" in [r.req_id for r in so.scheduled_new_reqs]
+    if g_next:
+        assert st.pinned and st.x == gn and coord.cnt["rewind"] == int(g_first > 0) + 1
+        so, n = step(11)
+        hit = total - n
+        assert hit >= (32 if g_first == g_next else 0) and st.x == gn
+    else:
+        assert st.pinned and st.x == zero and coord.cnt["pin"] == 1 + int(g_first == 0)
+    assert coord.cnt["missing"] == coord.cnt["bad"] == coord.cnt["error"] == 0
+
+
+def test_split_session_restart_frees_its_model_runner_slot():
+    # An update queued while the session runs restarts it inside
+    # update_from_output; without blocks it is enqueued behind earlier waiting
+    # requests that the scheduler admits up to max_num_seqs. The model runner
+    # holds exactly max_num_seqs slots: the restart must free the session's.
+    vutils = pytest.importorskip("tests.v1.core.utils")
+    from vllm import SamplingParams
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+    from vllm.v1.outputs import ModelRunnerOutput
+    from vllm.v1.request import Request, RequestStatus
+
+    from fp4local_abliterated.report import g_to_bits, with_report
+    from fp4local_abliterated.scheduler import GateCoordinator, install_hasher
+
+    install_hasher()
+    init_none_hash(sha256)
+    sched = vutils.create_scheduler(enable_prefix_caching=True, block_size=16, max_num_seqs=2)
+    coord = GateCoordinator(sched, "ns", split=True)
+    hasher = get_request_block_hasher(16, sha256)
+    zero, gx = g_to_bits(0.0), g_to_bits(0.5)
+    slots: set[str] = set()
+
+    def request(tokens, rid, max_tokens=2, resumable=False):
+        return Request(request_id=rid, prompt_token_ids=list(tokens),
+                       sampling_params=SamplingParams(max_tokens=max_tokens, ignore_eos=True),
+                       pooling_params=None, block_hasher=hasher, resumable=resumable)
+
+    def step(report=None):
+        so = sched.schedule()
+        # The model runner's order: free finished and preempted, then add new.
+        slots.difference_update(so.finished_req_ids | (so.preempted_req_ids or set()))
+        for n in so.scheduled_new_reqs:
+            slots.discard(n.req_id)
+            assert len(slots) < 2, f"No free indices: {sorted(slots)} + {n.req_id}"
+            slots.add(n.req_id)
+        ids = [n.req_id for n in so.scheduled_new_reqs] + list(so.scheduled_cached_reqs.req_ids)
+        out = ModelRunnerOutput(req_ids=ids, sampled_token_ids=[[7] for _ in ids])
+        sched.update_from_output(so, with_report(out, report or {}))
+        return so
+
+    s = request(range(1, 41), "s", resumable=True)
+    sched.add_request(s)
+    sched.add_request(request(range(500, 540), "c", max_tokens=3))
+    step({"s": (0, zero, gx), "c": (0, zero, zero)})  # s rewinds to class x, c pins
+    step()  # s resent in full: pins, samples its 1st token; c its 2nd
+    sched.add_request(request(range(200, 240), "a"))
+    sched.add_request(request(range(300, 340), "b"))
+    sched.add_request(request(range(100, 120), "s", resumable=True))  # queued while running
+    assert s.status == RequestStatus.RUNNING and coord.state["s"].x == gx
+    step()  # s and c stop; s continues with the update: restarted, enqueued behind a, b
+    assert coord.cnt["session_restart"] == 1 and s.status == RequestStatus.WAITING
+    so = step({"a": (0, zero, zero), "b": (0, zero, zero)})
+    assert {n.req_id for n in so.scheduled_new_reqs} == {"a", "b"}
+    assert "s" in so.preempted_req_ids and "s" not in slots
+    for _ in range(4):
+        step({"s": (coord.state["s"].epoch, zero, zero)})
+    assert coord.state["s"].pinned and "s" in slots and coord.cnt["error"] == 0
+
+
+def test_session_update_without_split_stays_a_spec_pass_on_its_class():
+    from fp4local_abliterated.report import SPEC, g_to_bits
+
+    sched, coord, request, step = _session_rig(split=False)
+    gx = g_to_bits(0.5)
+    s = request(range(1, 41))
+    sched.add_request(s)
+    step(7, {"s": (0, gx, gx)})  # whole prompt in one forward: latched, pins g*
+    assert coord.state["s"].pinned and coord.state["s"].x == gx
+    step(8)
+    kept = s.num_computed_tokens
+    sched.add_request(request(range(100, 120)))
+    st = coord.state["s"]
+    assert (st.mode, st.x, st.pinned) == (SPEC, gx, False)
+    assert coord.cnt["session_restart"] == 0 and s.num_computed_tokens == kept > 0

@@ -60,6 +60,7 @@ A plain projection changes every request. With a `gate` block the projection is 
 - at the entry of that layer each token gets a score `s = vᵀx`, with `x` the residual averaged over its hyper-connection streams, and a gate `g = clamp((s − lo) / (hi − lo), 0, 1)`;
 - the residual entering that layer is projected once with `residual_lambda · g`, because projecting writers alone cannot remove what earlier layers already wrote; the writers of that layer and later ones use `lambda · g`;
 - with `latch`, each request keeps the gate of its last prompt token for its whole generation.
+- with `project_from`, a layer below `layer` (latch only), the gate is still scored at `layer`, but each request is projected from layer `project_from` on: the residual entering that layer with `residual_lambda · g`, its writers and later ones with `lambda · g`. A prompt's first pass runs unprojected and reports the gate its last token scored; when that differs from the gate applied, the scheduler recomputes the request with the reported gate before any token is returned, so a prompt that scores is projected from `project_from` in full.
 
 `lo` and `hi` depend on the model, the direction and the layer; pick them from the scores of harmful and harmless prompts at that layer. Add the block with:
 
@@ -75,7 +76,7 @@ which writes
   "gate": {"layer": 13, "lo": 0.3, "hi": 0.4, "latch": true, "residual_lambda": 1.75}}
 ```
 
-`--gate-residual-lambda` defaults to `--lambda`; `--no-gate-latch` gates each token on its own score instead.
+`--gate-residual-lambda` defaults to `--lambda`; `--no-gate-latch` gates each token on its own score instead. `fp4local-abliterate` does not write `project_from`; add `"project_from": <layer>` to the `gate` block by hand.
 
 A gated checkpoint is served like any other: prefix caching (hybrid attention and Mamba groups included), CUDA graphs, speculative decoding (MTP included), preemption and pipeline parallelism all work, and a request's tokens get the same gate however its prompt is split into chunks or found in the prefix cache. The plugin keeps that true on both sides of vLLM:
 
@@ -100,7 +101,7 @@ The first three forward passes log a line `abliteration gate latch: call=... req
 
 | vLLM architecture | Models | Tested with |
 |---|---|---|
-| Qwen4Exp (`Qwen4ExpForCausalLM`, `Qwen4ExpForConditionalGeneration`, `Qwen4ExpMTP`) | Qwen3.8-Flash-Next, Qwen4-35B-A3B | `nvidia/Qwen3.8-Flash-Next-FP4-Local` on vLLM 0.32.1rc1.dev467 (nightly), sm_80, tensor parallel, MTP on <br>gate with latch: a Qwen4-35B-A3B NVFP4 checkpoint on vLLM 0.35.0rc1.dev460, sm_80, with prefix caching and CUDA graphs on, with MTP, and with pipeline parallel size 2 |
+| Qwen4Exp (`Qwen4ExpForCausalLM`, `Qwen4ExpForConditionalGeneration`, `Qwen4ExpMTP`) | Qwen3.8-Flash-Next, Qwen4-35B-A3B | `nvidia/Qwen3.8-Flash-Next-FP4-Local` on vLLM 0.32.1rc1.dev467 (nightly), sm_80, tensor parallel, MTP on <br>gate with latch: a Qwen4-35B-A3B NVFP4 checkpoint on vLLM 0.35.0rc1.dev460, sm_80, with prefix caching and CUDA graphs on, with MTP, and with pipeline parallel size 2 <br>gate with latch and `project_from`: `nvidia/Qwen3.8-Flash-Next-FP4-Local` on vLLM 0.35.0rc1.dev874, sm_80, with prefix caching, CUDA graphs, MTP and pipeline parallel size 2 |
 
 Each architecture is one entry in [`adapters.py`](https://github.com/lesj0610/fp4local-abliterated/blob/main/src/fp4local_abliterated/adapters.py): the vLLM module that defines it, the decoder layer class, and which submodules write into the residual stream. Everything else is shared. The plugin registers an `Abliterated<Arch>` subclass for every listed architecture through `ModelRegistry`, and attaches forward hooks after vLLM builds the model.
 

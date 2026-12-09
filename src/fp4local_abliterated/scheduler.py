@@ -28,6 +28,12 @@ KV events: a private pass's BlockStored are held and released renamed at pin
 take_events filter drops any event naming a private hash.
 KV connector: plugin requests are invisible to it (no load, no save/export).
 Streaming session update: new SPEC pass on the pinned class, unpinned.
+project_from (split): the runner projects every token of a pass with x from
+project_from on, before the gate layer that scores g*, so a pass with x != 0
+cannot report a clean g*. A new request only looks up class 0 (FRESH or
+SPEC(0)); g* != 0 rewinds it once to SPEC(g*) pinned. A session update on
+class 0 reports as above; on a class x != 0 the session frees its KV and the
+extended prompt runs as a new class 0 pass.
 """
 
 from __future__ import annotations
@@ -69,16 +75,17 @@ class _St:
 
 
 class GateCoordinator:
-    def __init__(self, scheduler, ns: str, registry_size: int = 8):
+    def __init__(self, scheduler, ns: str, registry_size: int = 8, split: bool = False):
         self.s = scheduler
         self.ns = ns
+        self.split = split  # gate project_from < layer (see the module docstring)
         self.registry_size = registry_size
         self.registry: OrderedDict[int, None] = OrderedDict()  # published g classes
         self.state: dict[str, _St] = {}
         self.cnt = dict(late=0, unknown=0, rewind=0, pin=0, bad=0, missing=0, error=0,
-                        rewind_preempted=0, new_pass=0, session=0, ext_hidden=0, renamed=0,
-                        evicted=0, events_dropped=0, events_trimmed=0, removed_private=0,
-                        ev_filtered=0, ev_leak_stored=0)
+                        rewind_preempted=0, new_pass=0, session=0, session_restart=0,
+                        ext_hidden=0, renamed=0, evicted=0, events_dropped=0, events_trimmed=0,
+                        removed_private=0, ev_filtered=0, ev_leak_stored=0)
         self._term: dict[int, tuple] = {}  # id(scheduler_output) -> (so, {rid: epoch})
         self._gone: set = set()  # plugin ids that left state since the last connector build
         self._retired: set = set()  # private chain hashes of ended passes
@@ -277,12 +284,14 @@ class GateCoordinator:
 
     def _best_hit(self, r: Request) -> int | None:
         km = self.s.kv_cache_manager
-        if not self.registry or not km.prefix_cache_lookup_enabled(r):
+        # Split: only class 0 KV was computed before the gate was known.
+        classes = (g_to_bits(0.0),) if self.split else tuple(reversed(self.registry))
+        if not classes or not km.prefix_cache_lookup_enabled(r):
             return None
         hasher = r._block_hasher
         best, best_len = None, 0
         max_len = r.get_max_cache_hit_length(None)
-        for bits in reversed(self.registry):  # most recent first
+        for bits in classes:  # most recent first
             r._fp4la_ns = (self.ns, bits)
             r.block_hashes.clear()
             r.block_hashes.extend(hasher(r))
@@ -428,11 +437,16 @@ class GateCoordinator:
 
     # ---- streaming session -------------------------------------------------
     def update_session(self, session: Request, update) -> bool:
-        """Extended prompt: its g* may differ. New unpinned SPEC pass on the pinned class.
+        """Extended prompt: its g* may differ. New unpinned pass, reported again.
 
-        Earlier tokens keep their KV (computed with st.x); the new tokens apply
-        st.x; the report at the new last prompt token pins (g* == x) or rewinds
-        (full recompute with g*).
+        Earlier tokens keep their KV (computed with st.x) and the new tokens
+        apply st.x (SPEC on the pinned class); the report at the new last
+        prompt token pins (g* == x) or rewinds (full recompute with g*).
+        Split with st.x != 0: that KV projects layers project_from .. layer - 1,
+        so the gate layer cannot score the extended prompt cleanly. The session
+        drops its blocks (they stay cached under class x) and runs the whole
+        extended prompt as a new class 0 pass (FRESH or SPEC(0)), which pins
+        g* == 0 or rewinds once with g* (a class x hit when g* == x).
         """
         ok = self._session(session, update)
         st = self.state.get(session.request_id)
@@ -442,10 +456,55 @@ class GateCoordinator:
                 if session._block_hasher is not None:
                     self._rekey(session, st.x)
             st.epoch += 1
-            st.mode, st.pinned, st.fail = SPEC, False, 0
+            st.pinned, st.fail = False, 0
+            if self.split and st.x != g_to_bits(0.0):
+                self._session_restart(session, st)
+            else:
+                st.mode = SPEC
             self._set_meta(session, st)  # sampling_params were replaced by the update
             self.cnt["session"] += 1
         return ok
+
+    def _session_restart(self, session: Request, st: _St) -> None:
+        """Free a waiting session's KV and key it as a new class 0 request.
+
+        Same release as vLLM's _preempt_request (deferred block free when an
+        in-flight step may still write them); the session is WAITING and is
+        resent in full when scheduled. Also as there, the model runner is told
+        to free the request's slot: an update queued while the session ran
+        restarts it in update_from_output, and vLLM then enqueues it without
+        blocks behind other waiting requests, which the scheduler may admit up
+        to the runner's slot count (held KV would have put it first in line).
+        """
+        s = self.s
+        if s.aux_output_connector is not None:
+            s.aux_output_connector.request_finished(session)
+        s._free_request_blocks(session)
+        s.reset_preempted_req_ids.add(session.request_id)
+        s.encoder_cache_manager.free(session)
+        s._pending_encoder_input_ids.pop(session.request_id, None)
+        s._inflight_prefills.discard(session)
+        session.num_computed_tokens = 0
+        if session.spec_token_ids:
+            session.spec_token_ids = []
+        # vLLM's resumable-finish path already marked the old turn's in-flight
+        # output as drop-mode stale; keep that invariant explicit (as in
+        # _preempt_request) since the old pass ran with a different x.
+        session.num_stale_output_tokens = session.num_in_flight_tokens
+        session.drop_stale_output = session.num_stale_output_tokens > 0
+        session.num_output_placeholders = 0
+        session.num_output_placeholder_steps = 0
+        st.x = g_to_bits(0.0)
+        x = self._best_hit(session) if session._block_hasher is not None else None
+        if x is not None:
+            st.mode = SPEC
+            self._rekey(session, x)
+        elif session._block_hasher is not None:
+            st.mode = FRESH
+            self._key_tmp(session, st)
+        else:
+            st.mode = FRESH
+        self.cnt["session_restart"] += 1
 
     # ---- preemption ------------------------------------------------------
     def preempt_request(self, request, timestamp, drop_stale_output=False):
@@ -607,10 +666,12 @@ def install_scheduler_hooks() -> None:
         if ns is None:
             return
         install_hasher()
-        coordinator = GateCoordinator(self, ns)
+        gate = self.vllm_config.model_config.hf_config.abliteration_config["gate"]
+        split = int(gate.get("project_from", gate["layer"])) < int(gate["layer"])
+        coordinator = GateCoordinator(self, ns, split=split)
         coordinator.install_connector_gate()
         self._fp4la_coordinator = coordinator
-        logger.info("Abliteration gate latch: scheduler coordinator on (ns %s)", ns)
+        logger.info("Abliteration gate latch: scheduler coordinator on (ns %s, split %s)", ns, split)
 
     Scheduler.__init__ = __init__
     Scheduler._fp4la = True

@@ -22,7 +22,15 @@ With a ``gate`` sub-block the projection is conditional on the prompt:
 * with ``latch`` every token of a request (prompt tokens from that layer on,
   and generated tokens) uses the gate ``g*`` of its last prompt token, however
   the prompt is chunked, cached, preempted or split over pipeline stages, so a
-  prompt that does not score is served unchanged.
+  prompt that does not score is served unchanged;
+* with ``project_from`` (below ``layer``, latch only) the gate is still read
+  at ``layer`` but every token is projected from that earlier layer on with a
+  gate known before the forward: its entry residual with ``residual_lambda *
+  x`` and its writers and later ones with ``lambda * x``. A pass applies the
+  metadata gate x to its prompt (x = 0 for a first pass) and reports the gate
+  ``g*`` its last prompt token scored at ``layer``; the scheduler pins x when
+  x == g* and otherwise recomputes the request with x = g* (rewind), so a
+  prompt that scores is projected from ``project_from`` in full.
 
 The latch has two halves. The scheduler (scheduler.py) keys the prefix cache by
 gate class and tells the runner, per request, whether this pass may take the
@@ -134,6 +142,17 @@ RAW_KEY = "fp4local_abliteration_raw_gate"
 _PAST_END = 1 << 62
 
 
+def _shift(base: torch.Tensor, coef: torch.Tensor, direction: torch.Tensor) -> torch.Tensor:
+    """``base`` ``[T, streams * H]`` minus ``coef`` ``[T, streams]`` times
+    ``direction`` per stream, in fp32. ``coef`` is measured on the residual that
+    ``base`` folds into (see ``Adapter.gate_residual``), so the layer's own fold
+    of the result equals that residual projected."""
+    t, hidden = coef.shape[0], direction.numel()
+    streams = base.reshape(t, -1, hidden).float()
+    out = streams - coef.unsqueeze(-1) * direction
+    return out.to(base.dtype).view(base.shape)
+
+
 def _token_offset() -> int:
     """First token of the running micro-batch in the batch (dual batch overlap)."""
     try:
@@ -159,8 +178,13 @@ class Gate:
         self.hi = float(block["hi"])
         self.latch = bool(block.get("latch", True))
         self.residual_lambda = float(block.get("residual_lambda", 0.0))
+        self.project_from = int(block.get("project_from", self.layer))
         if not self.hi > self.lo:
             raise ValueError("abliteration_config.gate: hi must exceed lo")
+        if not 0 <= self.project_from <= self.layer:
+            raise ValueError("abliteration_config.gate: project_from must be in [0, layer]")
+        if self.project_from < self.layer and not self.latch:
+            raise ValueError("abliteration_config.gate: project_from needs latch")
         self.max_tokens = max_tokens
         self.max_reqs = max_reqs
         self.has_layer = False  # this pipeline stage holds the gate layer
@@ -178,6 +202,8 @@ class Gate:
             kw = {"device": device}
             self.g_buf = torch.zeros(self.max_tokens, dtype=torch.float32, **kw)
             self.raw_buf = torch.zeros(self.max_tokens, dtype=torch.float32, **kw)
+            # project_from: gate of each token's writers before the gate layer.
+            self.pre_buf = torch.zeros(self.max_tokens, dtype=torch.float32, **kw)
             # Gate of each request slot's generated tokens.
             self.slot_g = torch.zeros(rows, dtype=torch.float32, **kw)
             self.row_qsl = torch.full((rows + 1,), _PAST_END, dtype=torch.long, **kw)
@@ -190,9 +216,9 @@ class Gate:
             # Last gated forward: requests, last prompt tokens, requests gated on.
             self.stats = torch.zeros(3, dtype=torch.long, **kw)
 
-    def g_for(self, num_tokens: int) -> torch.Tensor:
+    def g_for(self, num_tokens: int, early: bool = False) -> torch.Tensor:
         off = _token_offset()
-        return self.g_buf[off : off + num_tokens]
+        return (self.pre_buf if early else self.g_buf)[off : off + num_tokens]
 
     def stage(
         self,
@@ -266,6 +292,10 @@ class Gate:
         here = term & (src >= off) & (src < off + t)
         whole = (start >= off) & (end <= off + t)
         fresh = self.row_fresh & (c == 0) & here & whole
+        if self.project_from < self.layer:
+            # Every token took its gate at project_from, before this score: no
+            # latch, the report pins x or rewinds with g*.
+            fresh = torch.zeros_like(fresh)
         used = torch.where(fresh, raw[(src - off).clamp(0, t - 1)], self.row_x)
         slot = self.row_req
         row_g = torch.where(prompt_row, used, self.slot_g[slot])
@@ -278,12 +308,61 @@ class Gate:
         )
         return row_g[row]
 
+    def early(
+        self,
+        residual: torch.Tensor,
+        direction: torch.Tensor,
+        project: bool = True,
+        base: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """At the entry of the first layer from ``project_from`` on that this
+        pipeline stage holds: gate every token with a gate known before this
+        forward and, at layer ``project_from`` itself (``project``), return the
+        residual projected with ``residual_lambda``.
+
+        The projection is measured on ``residual`` and applied to ``base``
+        (default ``residual``), the layer input that ``residual`` folds; with
+        no projection ``base`` comes back as is.
+
+        Tokens of a prompt row (including generated tokens recomputed after a
+        preemption) take the row's ``x``, the gate ``_latched`` gives them at
+        ``layer`` too; tokens of a decode row take their slot's gate, which
+        :meth:`stage` set to the ``x`` of the pass. Only row metadata is read,
+        so every stage computes the same gates.
+        """
+        hidden = direction.numel()
+        rows = residual.reshape(-1, residual.shape[-1])
+        t = rows.shape[0]
+        off = _token_offset()
+        self.allocate(residual.device)
+        if off + t > self.max_tokens:
+            raise RuntimeError(f"abliteration gate: {off + t} tokens > {self.max_tokens}")
+        qsl = self.row_qsl
+        tok = torch.arange(off, off + t, device=residual.device)
+        row = torch.searchsorted(qsl[1:], tok, right=True).clamp_(max=self.max_reqs)
+        c, plen, valid = self.row_done, self.row_plen, self.row_valid
+        row_g = torch.where(c < plen, self.row_x, self.slot_g[self.row_req])
+        row_g = torch.where(valid, row_g, torch.zeros_like(row_g))
+        pre = row_g[row]
+        self.pre_buf[off : off + t].copy_(pre)
+        base = residual if base is None else base
+        if not project or self.residual_lambda == 0.0:
+            return base
+        streams = rows.view(t, -1, hidden).float()
+        coef = (streams @ direction) * (pre * self.residual_lambda).unsqueeze(1)
+        return _shift(base, coef, direction)
+
     def enter(
-        self, residual: torch.Tensor, positions: torch.Tensor, direction: torch.Tensor
+        self,
+        residual: torch.Tensor,
+        positions: torch.Tensor,
+        direction: torch.Tensor,
+        base: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Set the gate from the residual ``[T, streams * H]`` entering the gate
-        layer; return that residual, projected when ``residual_lambda`` is set
-        (writer projection alone cannot remove what earlier layers wrote)."""
+        layer; return ``base`` (default ``residual``, see :meth:`early`),
+        projected when ``residual_lambda`` is set (writer projection alone
+        cannot remove what earlier layers wrote)."""
         hidden = direction.numel()
         rows = residual.reshape(-1, residual.shape[-1])
         t = rows.shape[0]
@@ -297,11 +376,12 @@ class Gate:
         self.raw_buf[off : off + t].copy_(raw)
         gate = self._latched(raw, off) if self.latch else raw
         self.g_buf[off : off + t].copy_(gate)
-        if self.residual_lambda == 0.0:
-            return residual
+        base = residual if base is None else base
+        if self.residual_lambda == 0.0 or self.project_from < self.layer:
+            # project_from: every token had its entry residual projected there.
+            return base
         coef = (streams @ direction) * (gate * self.residual_lambda).unsqueeze(1)
-        out = streams - coef.unsqueeze(-1) * direction
-        return out.to(residual.dtype).view(residual.shape)
+        return _shift(base, coef, direction)
 
     # Pipeline parallelism: stages after the gate layer get the gate with the
     # hidden states (see models.py).
@@ -334,7 +414,13 @@ class Gate:
             )
 
 
-def _hook(owner: nn.Module, lam: float, packed: bool, gate: Gate | None = None):
+def _hook(
+    owner: nn.Module,
+    lam: float,
+    packed: bool,
+    gate: Gate | None = None,
+    early: bool = False,
+):
     def hook(module, args, output):
         out = output[0] if isinstance(output, tuple) else output
         # A MoE block whose shared expert is added later returns its routed and
@@ -347,7 +433,7 @@ def _hook(owner: nn.Module, lam: float, packed: bool, gate: Gate | None = None):
         if gate is not None:
             if gate.g_buf is None:
                 raise RuntimeError("abliteration gate was not set before this write")
-            g = gate.g_for((out.routed if split else out)[..., 0].numel())
+            g = gate.g_for((out.routed if split else out)[..., 0].numel(), early)
         if packed:
             ablate(out[..., -direction.numel() :], direction, lam, inplace=True, gate=g)
             return output
@@ -368,10 +454,33 @@ def _gate_hook(owner: nn.Module, gate: Gate, adapter: Adapter):
     def hook(module, args, kwargs):
         if args:
             raise RuntimeError("abliteration gate expects keyword arguments")
-        residual, kwargs = adapter.gate_residual(module, kwargs)
-        kwargs["hidden_states"] = gate.enter(
-            residual, kwargs["positions"], owner.ablit_direction
+        residual = adapter.gate_residual(module, kwargs)
+        out = gate.enter(
+            residual,
+            kwargs["positions"],
+            owner.ablit_direction,
+            base=kwargs["hidden_states"],
         )
+        if out is not kwargs["hidden_states"]:
+            kwargs = {**kwargs, "hidden_states": out}
+        return args, kwargs
+
+    return hook
+
+
+def _early_hook(owner: nn.Module, gate: Gate, adapter: Adapter, project: bool):
+    def hook(module, args, kwargs):
+        if args:
+            raise RuntimeError("abliteration gate expects keyword arguments")
+        if not project:
+            # A later stage's first layer before the gate layer: the residual
+            # arrived projected; only set the gates of this stage's writers.
+            gate.early(kwargs["hidden_states"], owner.ablit_direction, project=False)
+            return args, kwargs
+        residual = adapter.gate_residual(module, kwargs)
+        out = gate.early(residual, owner.ablit_direction, base=kwargs["hidden_states"])
+        if out is not kwargs["hidden_states"]:
+            kwargs = {**kwargs, "hidden_states": out}
         return args, kwargs
 
     return hook
@@ -691,6 +800,7 @@ def attach_abliteration(
     layers = 0
     hooked_layers = 0
     gate_layer = None
+    early_layers = {}  # this stage's layers in project_from .. layer - 1
     for name, module in model.named_modules():
         kind = type(module).__name__
         match = _LAYER_RE.search(name)
@@ -699,16 +809,20 @@ def attach_abliteration(
             layers += 1
             if gate is not None and index == gate.layer:
                 gate_layer = module
-        # Gated: writers before the gate layer (and the embedding) stay as they are.
-        if gate is not None and (index is None or index < gate.layer):
+            if gate is not None and index is not None and gate.project_from <= index < gate.layer:
+                early_layers[index] = module
+        # Gated: writers before the gate layer, or before project_from (and the
+        # embedding), stay as they are.
+        if gate is not None and (index is None or index < gate.project_from):
             continue
+        early = gate is not None and index < gate.layer
         before = sites
         for attr in adapter.writers.get(kind, ()):
             target = getattr(module, attr, None)
             if target is None or type(target).__name__ == "PPMissingLayer":
                 continue
             packed = (kind, attr) in adapter.packed_writers
-            target.register_forward_hook(_hook(model, lam, packed, gate))
+            target.register_forward_hook(_hook(model, lam, packed, gate, early))
             sites += 1
         if kind == adapter.layer_class and sites > before:
             hooked_layers += 1
@@ -721,6 +835,15 @@ def attach_abliteration(
     pp_size = 1 if vllm_config is None else vllm_config.parallel_config.pipeline_parallel_size
     if gate is not None and gate_layer is None and pp_size == 1:
         raise RuntimeError(f"abliteration gate layer {gate.layer} not found")
+    if gate is not None and gate.project_from < gate.layer:
+        if gate.project_from not in early_layers and pp_size == 1:
+            raise RuntimeError(f"abliteration project_from layer {gate.project_from} not found")
+        if early_layers:
+            first = min(early_layers)
+            early_layers[first].register_forward_pre_hook(
+                _early_hook(model, gate, adapter, first == gate.project_from),
+                with_kwargs=True,
+            )
     if gate is not None and gate_layer is not None:
         gate_layer.register_forward_pre_hook(
             _gate_hook(model, gate, adapter), with_kwargs=True
@@ -737,10 +860,11 @@ def attach_abliteration(
             _add_gate_to_intermediate_tensors(model)
     if gate is not None:
         logger.info(
-            "Abliteration gate on %s: layer %d, ramp %.4g..%.4g, latch %s, "
-            "residual lambda %.4g",
+            "Abliteration gate on %s: layer %d (project from %d), ramp %.4g..%.4g, "
+            "latch %s, residual lambda %.4g",
             type(model).__name__,
             gate.layer,
+            gate.project_from,
             gate.lo,
             gate.hi,
             gate.latch,
