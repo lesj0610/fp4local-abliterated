@@ -15,6 +15,13 @@ from fp4local_abliterated.models import PREFIX  # noqa: E402
 ARCH = ADAPTERS[0].architectures[0]
 
 
+@pytest.fixture(autouse=True)
+def _fresh_keys():
+    _modelinfo._key_for.cache_clear()
+    yield
+    _modelinfo._key_for.cache_clear()
+
+
 def _entry():
     register()
     return registry.ModelRegistry.models[ARCH]
@@ -58,10 +65,42 @@ def test_key_follows_the_subclassed_vllm_package(monkeypatch):
         return "changed" if name == base else real(name)
 
     monkeypatch.setattr(_modelinfo, "_package_hash", changed)
+    _modelinfo._key_for.cache_clear()
     assert entry._plugin_key() not in (None, key)
 
     monkeypatch.setattr(_modelinfo, "_package_hash", lambda name: None)
+    _modelinfo._key_for.cache_clear()
     assert entry._plugin_key() is None
+
+
+def test_key_is_computed_once_and_extra_arguments_pass_through(monkeypatch):
+    entry = _entry()
+    calls = []
+    real = _modelinfo._package_hash
+    monkeypatch.setattr(
+        _modelinfo, "_package_hash", lambda name: calls.append(name) or real(name)
+    )
+    key = entry._plugin_key()
+    assert entry._plugin_key() == key and len(calls) == 2
+
+    seen = {}
+
+    def load(self, module_hash, *args, **kwargs):
+        seen["load"] = (module_hash, args, kwargs)
+
+    def save(self, mi, module_hash, *args, **kwargs):
+        seen["save"] = (module_hash, args, kwargs)
+
+    monkeypatch.setattr(
+        registry._LazyRegisteredModel, "_load_modelinfo_from_cache", load
+    )
+    monkeypatch.setattr(registry._LazyRegisteredModel, "_save_modelinfo_to_cache", save)
+    entry._load_modelinfo_from_cache("h", 1, extra=2)
+    entry._save_modelinfo_to_cache(None, "h", 1, extra=2)
+    assert seen == {
+        "load": (key, (1,), {"extra": 2}),
+        "save": (key, (1,), {"extra": 2}),
+    }
 
 
 def test_failed_swap_keeps_the_plain_entry(monkeypatch):
@@ -76,7 +115,7 @@ def test_failed_swap_keeps_the_plain_entry(monkeypatch):
     assert models[ARCH] is plain
 
 
-def test_entry_survives_the_inspection_subprocess_pickle():
+def test_entry_survives_a_cloudpickle_round_trip():
     cloudpickle = pytest.importorskip("cloudpickle")
     entry = _entry()
     clone = cloudpickle.loads(cloudpickle.dumps(entry))

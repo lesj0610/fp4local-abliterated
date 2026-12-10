@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fp4local-abliterated"
-version = "0.3.4"
+version = "0.3.5"
 description = "vLLM plugin that abliterates models at inference time, without editing their weights"
 readme = "README.md"
 license = "Apache-2.0"

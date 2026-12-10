@@ -52,6 +52,8 @@ Abliteration on AbliteratedQwen4ExpMTP: lambda 1.5, 5 residual writes in 1 layer
 
 If the line is missing, the model is being served without abliteration.
 
+vLLM caches what it learns about a model class in `$VLLM_CACHE_ROOT/modelinfos`. Since 0.3.4 the plugin keys its entries by the vLLM version, the plugin package and the vLLM package its classes subclass (`vllm.models.qwen4_exp` for Qwen4Exp), so a different vLLM version or a change to either package refreshes them. Other vLLM changes that keep the version string, such as pulling an editable checkout without reinstalling it, are not detected; clear that directory after such an update. With 0.3.3 and earlier a stale entry could stop pipeline-parallel MTP from starting until the directory was cleared.
+
 ### Gating on the prompt
 
 A plain projection changes every request. With a `gate` block the projection is applied only to requests whose prompt points along the direction, and other requests are served by the unmodified model:
@@ -85,8 +87,6 @@ A gated checkpoint is served like any other: prefix caching (hybrid attention an
 - pipeline parallelism passes the gate from the stage that computes it to the later stages;
 - the MTP draft model runs unprojected; the target model still checks every draft token, so this can only change the acceptance rate, not the output;
 - gated requests are hidden from KV connectors (no external KV is loaded into or saved from them).
-
-vLLM caches what it learns about a model class in `$VLLM_CACHE_ROOT/modelinfos`. Since 0.3.4 the plugin keys its entries by the vLLM version, the plugin package and the vLLM package its classes subclass (`vllm.models.qwen4_exp` for Qwen4Exp), so a different vLLM version or a change to either package refreshes them. Other vLLM changes that keep the version string, such as pulling an editable checkout without reinstalling it, are not detected; clear that directory after such an update. With 0.3.3 and earlier a stale entry could stop pipeline-parallel MTP from starting until the directory was cleared.
 
 Gating is implemented for Qwen4Exp only.
 

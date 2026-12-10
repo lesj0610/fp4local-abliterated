@@ -11,13 +11,14 @@ said ``may_use_target_embed=False`` and pipeline-parallel MTP failed to start.
 
 The entries registered here read and write the cache under a key made of the
 vLLM version, the plugin package and the vLLM package the subclass comes from.
-The key replaces the module hash at the cache read and write, which every
-supported vLLM calls with the same arguments. Changes elsewhere in vLLM that
+The key replaces the module hash at the cache read and write and is computed
+once per process; other arguments of those calls are passed through. Changes elsewhere in vLLM that
 keep the version string are not detected. vLLM imports this module only
 through ``register()``, and subprocesses unpickle the entries from it.
 """
 
 import dataclasses
+import functools
 import hashlib
 import importlib.util
 from pathlib import Path
@@ -41,33 +42,46 @@ def _package_hash(name: str) -> str | None:
     return _LazyRegisteredModel._get_modelinfo_module_hash(origin)
 
 
+@functools.cache
+def _key_for(class_name: str) -> str | None:
+    """Cache key for one registered class, computed once per process."""
+    try:
+        adapter = find_adapter(class_name.removeprefix(PREFIX))
+        parts = [
+            vllm.__version__,
+            _package_hash(__package__),
+            _package_hash(adapter.module) if adapter is not None else None,
+        ]
+    except Exception:
+        parts = [None]
+    if any(part is None for part in parts):
+        logger.warning(
+            "No model-info cache key for %s; vLLM inspects it on every start.",
+            class_name,
+        )
+        return None
+    return hashlib.sha256("\0".join(parts).encode()).hexdigest()
+
+
 class PluginLazyModel(_LazyRegisteredModel):
     def _plugin_key(self) -> str | None:
-        try:
-            adapter = find_adapter(self.class_name.removeprefix(PREFIX))
-            parts = [
-                vllm.__version__,
-                _package_hash(__package__),
-                _package_hash(adapter.module) if adapter is not None else None,
-            ]
-        except Exception:
-            parts = [None]
-        if any(part is None for part in parts):
-            logger.warning(
-                "No model-info cache key for %s; vLLM inspects it on every start.",
-                self.class_name,
-            )
-            return None
-        return hashlib.sha256("\0".join(parts).encode()).hexdigest()
+        return _key_for(self.class_name)
 
-    def _load_modelinfo_from_cache(self, module_hash: str) -> _ModelInfo | None:
+    # Extra arguments a later vLLM may add are passed through unchanged.
+    def _load_modelinfo_from_cache(
+        self, module_hash: str, *args, **kwargs
+    ) -> _ModelInfo | None:
         key = self._plugin_key()
-        return None if key is None else super()._load_modelinfo_from_cache(key)
+        if key is None:
+            return None
+        return super()._load_modelinfo_from_cache(key, *args, **kwargs)
 
-    def _save_modelinfo_to_cache(self, mi: _ModelInfo, module_hash: str) -> None:
+    def _save_modelinfo_to_cache(
+        self, mi: _ModelInfo, module_hash: str, *args, **kwargs
+    ) -> None:
         key = self._plugin_key()
         if key is not None:
-            super()._save_modelinfo_to_cache(mi, key)
+            super()._save_modelinfo_to_cache(mi, key, *args, **kwargs)
 
 
 def key_modelinfo_cache(registry, arch: str) -> None:
