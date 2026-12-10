@@ -17,8 +17,16 @@ def register() -> None:
     # Engine-core process: key the prefix cache by gate for latched checkpoints.
     install_scheduler_hooks()
 
+    try:
+        from ._modelinfo import key_modelinfo_cache
+    except Exception:
+        # vLLM moved its registry internals; keep its own cache behaviour.
+        key_modelinfo_cache = None
+
     for adapter in ADAPTERS:
         for arch in adapter.architectures:
             ModelRegistry.register_model(
                 arch, f"fp4local_abliterated.models:{PREFIX}{arch}"
             )
+            if key_modelinfo_cache is not None:
+                key_modelinfo_cache(ModelRegistry, arch)
