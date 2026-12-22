@@ -8,7 +8,7 @@ import pytest
 registry = pytest.importorskip("vllm.model_executor.models.registry")
 torch = pytest.importorskip("torch")
 
-from fp4local_abliterated import _modelinfo, register  # noqa: E402
+from fp4local_abliterated import ENV, _modelinfo, register  # noqa: E402
 from fp4local_abliterated.adapters import ADAPTERS  # noqa: E402
 from fp4local_abliterated.models import PREFIX  # noqa: E402
 
@@ -16,7 +16,8 @@ ARCH = ADAPTERS[0].architectures[0]
 
 
 @pytest.fixture(autouse=True)
-def _fresh_keys():
+def _fresh_keys(monkeypatch):
+    monkeypatch.setenv(ENV, "1")  # register() is a no-op while the plugin is off
     _modelinfo._key_for.cache_clear()
     yield
     _modelinfo._key_for.cache_clear()

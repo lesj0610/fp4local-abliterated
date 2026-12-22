@@ -10,7 +10,37 @@ vLLM 0.32.1rc0 or newer. Qwen4Exp checkpoints that store their PLE table in NVFP
 pip install fp4local-abliterated
 ```
 
-vLLM loads the plugin through its `vllm.general_plugins` entry point; no flag is needed.
+vLLM loads the plugin through its `vllm.general_plugins` entry point. Since 0.4.0 it stays off until you switch it on, see [Switch](#switch).
+
+## Switch
+
+The plugin is **off unless `FP4LOCAL_ABLITERATED` is `1`, `on`, `true` or `yes`**
+(`0`, `off`, `false`, `no` or unset: off):
+
+```bash
+FP4LOCAL_ABLITERATED=1 vllm serve <checkpoint>
+```
+
+Off, it registers no model class, hooks no scheduler and logs nothing, whatever model vLLM
+serves; other Qwen4Exp models then run on vLLM's own classes. Any other value makes
+`register()` raise a `ValueError`: vLLM's plugin loader wraps only `plugin.load()` in a try
+block, not the call to `register()`, so the exception reaches the caller and startup is
+aborted instead of a typo passing for "off". **A checkpoint with an `abliteration_config`
+block served with the switch off runs unabliterated**, without any message: add the
+variable to the start script of every such checkpoint when updating from 0.3.x, which
+always applied it.
+
+With the switch on, a checkpoint without an `abliteration_config` block in `config.json`
+runs unchanged.
+
+With the switch on, the plugin appends `FP4LOCAL_ABLITERATED` to
+`VLLM_RAY_EXTRA_ENV_VARS_TO_COPY` in the driver, before vLLM builds its executor. The Ray
+actors that read that list (the data-parallel engine actors) then load the plugin with the
+switch on. The Ray tensor- and pipeline-parallel workers instead take the whole driver
+environment with `setdefault`, so a different `FP4LOCAL_ABLITERATED` already set in the
+environment of a Ray node wins there and leaves that rank unprojected without an error: on
+every Ray node leave the switch unset or give it the driver's value. This is covered by
+unit tests only, not by a Ray server.
 
 ### FP4-Local loading was removed in 0.3.0
 
@@ -41,7 +71,7 @@ Do not add the block to a checkpoint whose weights were already abliterated; the
 
 ### Serving
 
-Serve the output directory as you would serve the base checkpoint. Checkpoints without `abliteration_config` run unchanged.
+Serve the output directory as you would serve the base checkpoint, with `FP4LOCAL_ABLITERATED=1` set (see [Switch](#switch)); without it the plugin is off and the projection is not applied. Checkpoints without `abliteration_config` run unchanged.
 
 At startup each worker logs one line for the model and one for an MTP draft, for example with Qwen3.8-Flash-Next-FP4-Local:
 
@@ -118,7 +148,7 @@ The direction used for [lesj0610/Qwen3.8-Flash-Next-FP4-Local-Abliterated](https
 The checkpoint needs a vLLM build that reads FP4-Local (see above).
 
 ```bash
-vllm serve <checkpoint> \
+FP4LOCAL_ABLITERATED=1 vllm serve <checkpoint> \
   --engram-config '{"cpu_offload": true}' \
   --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}'
 ```
